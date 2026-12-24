@@ -1,0 +1,1690 @@
+#!/usr/bin/env bash
+# mailctl - one-file installer and manager for a Stalwart mail server on Ubuntu.
+# Usage: mailctl help
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly MAILCTL_VERSION=1.1.0
+
+# ---------------------------------------------------------------- pinned files
+# Every download is compared with these hashes. To move to a newer Stalwart,
+# get a newer mailctl and run its `upgrade` command.
+declare -A PIN=(
+  [STALWART_VERSION]=1.3.2
+  [STALWART_SHA256_X86_64]=93f67daa04f446db3ed077549e116f0aa8cd25e23fc8d26616fcfcdc5c56aa45
+  [STALWART_SHA256_AARCH64]=b5d5b44c1280932595ca14d01ce7114dff4c6c5a51c52fc487ef7a63cbf916f9
+  [CLI_VERSION]=2.0.2
+  [CLI_SHA256_X86_64]=ec7ccb20e18d3ab734bcb385b5bb42e844da86910e2ed89b1f95ca7c08181f6f
+  [CLI_SHA256_AARCH64]=006d996a79e9a6f2c464a17e90cd71e4d8c2bffb1c7badcfd51c7d550692e8ce
+  [WEBUI_VERSION]=2.3.1
+  [WEBUI_SHA256]=8b0151ec68e382c97be9f51d5ea7d6839f0ff3dea15d5763236cc8d9fbcba1dd
+  [SPAM_RULES_VERSION]=3.0.8
+  [SPAM_RULES_SHA256]=32d1f4da4851ad312fd47c803a0735094d664aa6ab240eca3e748d182f8f1735
+)
+
+readonly GITHUB=https://github.com/stalwartlabs
+readonly ETC=/etc/mailctl STATE=/etc/mailctl/state
+readonly CONFIG=$ETC/config TOKEN_FILE=$ETC/api-token RESTIC_PW=$ETC/restic-password
+readonly OPT=/opt/stalwart DATA=/var/lib/stalwart BACKUPS=/var/backups/mailctl
+readonly SPOOL=$BACKUPS/spool CACHE=/var/cache/stalwart
+readonly UNIT=stalwart.service UNIT_DIR=/etc/systemd/system
+readonly ISOLATE=$UNIT_DIR/stalwart.service.d/mailctl-isolate.conf
+readonly SELF=/usr/local/sbin/mailctl CREDENTIALS=/root/mailctl-credentials
+readonly API=http://127.0.0.1:8080
+readonly LOCAL_KEEP=2
+readonly MAIL_PORTS='25 443 465 993'
+
+# ------------------------------------------------------------------- messages
+if [ -t 2 ]; then R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else R='' G='' Y='' B='' N=''; fi
+say()  { printf '%s\n' "$*" >&2; }
+step() { CURRENT_STEP=$*; printf '%s==>%s %s\n' "$B" "$N" "$*" >&2; }
+ok()   { printf '  %sok%s    %s\n' "$G" "$N" "$*" >&2; }
+warn() { printf '  %swarn%s  %s\n' "$Y" "$N" "$*" >&2; }
+bad()  { printf '  %sFAIL%s  %s\n' "$R" "$N" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+usage_error() { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 2; }
+
+CURRENT_STEP='' TMP='' ON_EXIT=''
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "$ON_EXIT" ]; then "$ON_EXIT" "$rc" || true; fi
+  stop_setup_unit
+  if [ -n "$TMP" ]; then rm -rf -- "$TMP"; fi
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ -n "$CURRENT_STEP" ]; then
+    say "Stopped at: $CURRENT_STEP"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap '' PIPE # a reader that went away must not skip the rollback
+trap 'exit 143' TERM HUP
+
+# not in /tmp: on Ubuntu 26.04 it can be mounted over while packages are installed
+tmpdir() { if [ -z "$TMP" ]; then TMP=$(mktemp -d /var/tmp/mailctl.XXXXXX); fi; }
+need_root() { [ "$(id -u)" = 0 ] || die "run this as root (sudo)"; }
+need_installed() { [ -e "$STATE/bootstrapped" ] || die "the mail server is not installed here; run: mailctl install"; }
+LOCKED=''
+lock() {
+  [ -z "$LOCKED" ] || return 0
+  exec 9>/run/mailctl.lock
+  flock -w 900 9 || die "another mailctl is running"
+  LOCKED=1
+  # left by a killed run; may hold keys or passwords
+  find /var/tmp -mindepth 1 -maxdepth 1 -name 'mailctl.*' -user root ! -path "${TMP:-/none}" -exec rm -rf {} +
+}
+# Call these two only while holding the lock: during a running upgrade or restore the marks are normal.
+no_unfinished_upgrade() { [ ! -e "$STATE/upgrade" ] || die "an upgrade was interrupted; first run: mailctl upgrade"; }
+no_unfinished_restore() { [ ! -e "$BACKUPS/pre-restore/.active" ] || die "a restore was interrupted; first run the same mailctl restore command again"; }
+is_tty() { [ -t 0 ] && [ -t 2 ]; }
+confirm() { # QUESTION; honours --yes
+  [ "$YES" = 1 ] && return 0
+  is_tty || usage_error "confirmation needed: run in a terminal or pass --yes"
+  local a; read -r -p "$1 [y/N] " a
+  [[ $a =~ ^[Yy] ]] || die "cancelled"
+}
+ver_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]; }
+random_password() { # 5 groups of 5, about 129 bits
+  local s=''
+  while [ "${#s}" -lt 25 ]; do s+=$(head -c 64 /dev/urandom | base64 -w0 | tr -dc 'a-hjkmnp-zA-HJ-NP-Z2-9'); done
+  s=${s:0:25}; printf '%s-%s-%s-%s-%s\n' "${s:0:5}" "${s:5:5}" "${s:10:5}" "${s:15:5}" "${s:20:5}"
+}
+write_file() { # MODE PATH < content, atomic
+  local t; t=$(mktemp "$2.XXXXXX"); cat > "$t"; chmod "$1" "$t"; mv -f "$t" "$2"
+}
+arch() { case $(uname -m) in x86_64) echo x86_64 ;; aarch64|arm64) echo aarch64 ;; *) echo "$(uname -m)" ;; esac; }
+
+# ------------------------------------------------------------------- settings
+readonly KNOWN_KEYS=' DOMAIN HOSTNAME_FQDN FIRST_USER ACME_EMAIL ACME_DIRECTORY ACME_CA_FILE PUBLIC_IPV4 PUBLIC_IPV6
+ SMARTHOST_HOST SMARTHOST_PORT SMARTHOST_USER SMARTHOST_PASSWORD SMARTHOST_SPF DNS_PROVIDER DNS_TOKEN DNS_PROVIDER_FILE
+ KEEP_DNS_TOKEN TAKE_OVER_DNS DNS_CHECK_SERVER RESTIC_REPOSITORY RESTIC_PASSWORD ALERT_URL HEARTBEAT_URL FIREWALL '
+declare -A CFG=()
+
+known_key() { [[ $KNOWN_KEYS =~ [[:space:]]$1[[:space:]] ]] || [[ $1 =~ ^(AWS|B2|RESTIC)_[A-Z0-9_]+$ ]]; }
+set_key() {
+  known_key "$1" || usage_error "unknown setting: $1"
+  case $2 in *$'\n'*|*$'\r'*) usage_error "setting $1 contains a line break" ;; esac
+  CFG[$1]=$2
+}
+load_config() { # FILE
+  local line k v
+  [ -r "$1" ] || usage_error "cannot read settings file $1"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ ^[[:space:]]*([A-Z][A-Z0-9_]*)=(.*)$ ]] || usage_error "$1: not a KEY=value line: ${line%%=*}"
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    if [[ $v =~ ^\"(.*)\"$ || $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
+    set_key "$k" "$v"
+  done < "$1"
+}
+save_config() {
+  mkdir -p "$ETC"; chmod 700 "$ETC"
+  local k
+  { echo "# mailctl settings. Edit, then run: mailctl install"
+    for k in "${!CFG[@]}"; do [ "$k" = RESTIC_PASSWORD ] || printf '%s=%s\n' "$k" "${CFG[$k]}"; done | sort
+  } | write_file 600 "$CONFIG"
+}
+cfg() { printf '%s' "${CFG[$1]:-${2:-}}"; }
+load_installed_config() { need_installed; load_config "$CONFIG"; }
+
+valid_domain() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$ && ${#1} -le 253 ]]; }
+valid_local()  { [[ $1 =~ ^[a-z0-9]([a-z0-9._+-]{0,62}[a-z0-9])?$ && $1 != *..* ]]; }
+valid_ipv4()   { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+valid_yesno()  { [[ $1 =~ ^(yes|no)$ ]]; }
+private_ipv4() { [[ $1 =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
+
+ask() { # KEY QUESTION DEFAULT
+  local a
+  [ -n "${CFG[$1]:-}" ] && return 0
+  if [ "$YES" = 1 ] || ! is_tty; then
+    [ -n "$3" ] || usage_error "$1 is required (settings file or --$(tr 'A-Z_' 'a-z-' <<<"$1"))"
+    CFG[$1]=$3; return 0
+  fi
+  read -r -p "$2${3:+ [$3]}: " a; set_key "$1" "${a:-$3}"
+}
+detect_ips() {
+  local ip
+  if [ -z "${CFG[PUBLIC_IPV4]:-}" ]; then
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1) || true
+    if [ -n "$ip" ] && private_ipv4 "$ip"; then
+      # behind provider NAT: ask a public service for the outside address
+      ip=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null) || ip=''
+    fi
+    if valid_ipv4 "$ip"; then CFG[PUBLIC_IPV4]=$ip; fi
+  fi
+  if [ -z "${CFG[PUBLIC_IPV6]:-}" ]; then
+    ip=$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | sed -n 's/.* src \([0-9a-f:]*\).*/\1/p' | head -n 1) || true
+    if [[ $ip =~ ^[23] ]]; then CFG[PUBLIC_IPV6]=$ip; fi
+  fi
+}
+check_settings() {
+  local k
+  CFG[DOMAIN]=$(tr 'A-Z' 'a-z' <<<"${CFG[DOMAIN]}"); CFG[DOMAIN]=${CFG[DOMAIN]%.}
+  valid_domain "${CFG[DOMAIN]}" || usage_error "DOMAIN is not a valid domain name: ${CFG[DOMAIN]}"
+  CFG[HOSTNAME_FQDN]=$(tr 'A-Z' 'a-z' <<<"$(cfg HOSTNAME_FQDN "mail.${CFG[DOMAIN]}")")
+  valid_domain "${CFG[HOSTNAME_FQDN]}" || usage_error "HOSTNAME_FQDN is not a valid host name"
+  [[ ${CFG[HOSTNAME_FQDN]} == *".${CFG[DOMAIN]}" ]] || usage_error "HOSTNAME_FQDN must be a name inside ${CFG[DOMAIN]}"
+  CFG[FIRST_USER]=$(tr 'A-Z' 'a-z' <<<"${CFG[FIRST_USER]}")
+  valid_local "${CFG[FIRST_USER]}" || usage_error "FIRST_USER must be the part before @, for example anna"
+  case ${CFG[FIRST_USER]} in admin|postmaster|abuse|mailctl-*) usage_error "FIRST_USER cannot be ${CFG[FIRST_USER]}: that name is reserved" ;; esac
+  : "${CFG[ACME_EMAIL]:=postmaster@${CFG[DOMAIN]}}" "${CFG[ACME_DIRECTORY]:=https://acme-v02.api.letsencrypt.org/directory}"
+  : "${CFG[FIREWALL]:=yes}" "${CFG[KEEP_DNS_TOKEN]:=no}" "${CFG[TAKE_OVER_DNS]:=no}"
+  for k in FIREWALL KEEP_DNS_TOKEN TAKE_OVER_DNS; do valid_yesno "${CFG[$k]}" || usage_error "$k must be yes or no"; done
+  if [ -n "${CFG[PUBLIC_IPV4]:-}" ]; then valid_ipv4 "${CFG[PUBLIC_IPV4]}" || usage_error "PUBLIC_IPV4 is not an IPv4 address"; fi
+  if [ -n "${CFG[SMARTHOST_HOST]:-}" ]; then
+    : "${CFG[SMARTHOST_PORT]:=587}"
+    [[ ${CFG[SMARTHOST_PORT]} =~ ^[0-9]{1,5}$ ]] || usage_error "SMARTHOST_PORT is not a port number"
+  fi
+  if [ -n "${CFG[DNS_PROVIDER]:-}" ] && [ -z "${CFG[DNS_TOKEN]:-}" ]; then usage_error "DNS_PROVIDER needs DNS_TOKEN"; fi
+  if [ -n "${CFG[DNS_PROVIDER_FILE]:-}" ] && [ ! -r "${CFG[DNS_PROVIDER_FILE]}" ]; then usage_error "cannot read DNS_PROVIDER_FILE"; fi
+  if [ -n "${CFG[ACME_CA_FILE]:-}" ] && [ ! -r "${CFG[ACME_CA_FILE]}" ]; then usage_error "cannot read ACME_CA_FILE"; fi
+}
+
+# ------------------------------------------------------------ command options
+YES=0 DRY_RUN=0 SKIP=',' PINS='' DOWNLOAD_DIR='' CONFIG_ARG=''
+ARGS=()
+declare -A FLAG=()
+parse_options() { # leaves positional arguments in ARGS
+  local key
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --yes|-y) YES=1 ;;
+      --dry-run) DRY_RUN=1 ;;
+      --purge|--notify|--auto|--scheduled|--password-stdin|--from-restic) FLAG[${1#--}]=1 ;;
+      --config|--pins|--download-dir|--skip-check|--snapshot)
+        [ $# -ge 2 ] || usage_error "$1 needs a value"
+        case $1 in --config) CONFIG_ARG=$2 ;; --pins) PINS=$2 ;; --download-dir) DOWNLOAD_DIR=$2 ;;
+          --skip-check) SKIP+=$2, ;; --snapshot) FLAG[snapshot]=$2 ;; esac
+        shift ;;
+      --*)
+        key=${1#--}; key=${key%%=*}; key=$(tr 'a-z-' 'A-Z_' <<<"$key")
+        known_key "$key" || usage_error "unknown option $1"
+        OPTION_KEYS+=("$key")
+        if [[ $1 == *=* ]]; then OPTION_VALUES+=("${1#*=}"); else
+          [ $# -ge 2 ] || usage_error "$1 needs a value"; OPTION_VALUES+=("$2"); shift
+        fi ;;
+      *) ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+OPTION_KEYS=() OPTION_VALUES=()
+apply_option_settings() { local i; for i in "${!OPTION_KEYS[@]}"; do set_key "${OPTION_KEYS[$i]}" "${OPTION_VALUES[$i]}"; done; }
+load_pins() {
+  local line
+  [ -n "$PINS" ] || return 0
+  [ -r "$PINS" ] || usage_error "cannot read $PINS"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ ^([A-Z0-9_]+)=([A-Za-z0-9.-]+)$ && -n ${PIN[${BASH_REMATCH[1]}]:-} ]] || usage_error "$PINS: bad line: $line"
+    PIN[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+  done < "$PINS"
+}
+skipped() { [[ $SKIP == *",$1,"* ]]; }
+
+# ------------------------------------------------------------- verified files
+fetch() { # COMPONENT VERSION ASSET SHA256 URL -> path in $TMP
+  local out=$TMP/$3 f sum
+  for f in "$DOWNLOAD_DIR/$1-$2/$3" "$DOWNLOAD_DIR/$3"; do
+    if [ -n "$DOWNLOAD_DIR" ] && [ -f "$f" ]; then cp -- "$f" "$out"; break; fi
+  done
+  if [ ! -f "$out" ]; then
+    curl -fsSL --proto '=https' --retry 4 --retry-delay 2 --connect-timeout 20 -o "$out" "$5" || die "download failed: $5"
+  fi
+  sum=$(sha256sum "$out" | cut -d' ' -f1)
+  [ "$sum" = "$4" ] || die "checksum mismatch for $3
+  expected $4
+  got      $sum
+Nothing from this file was installed."
+}
+install_release() { # puts the pinned files in place; does not switch `current`
+  local a u v=${PIN[STALWART_VERSION]} c=${PIN[CLI_VERSION]} dir
+  a=$(arch); u=${a^^}; dir=$OPT/releases/$v
+  tmpdir
+  local pins="${PIN[STALWART_SHA256_$u]} ${PIN[CLI_SHA256_$u]}" binaries='' webui='' rules=''
+  # every file is verified before the first one is put in place
+  if [ "$(cat "$dir/.pins" 2>/dev/null)" != "$pins" ]; then
+    binaries=1
+    fetch stalwart "$v" "stalwart-$a-unknown-linux-gnu.tar.gz" "${PIN[STALWART_SHA256_$u]}" \
+      "$GITHUB/stalwart/releases/download/v$v/stalwart-$a-unknown-linux-gnu.tar.gz"
+    fetch cli "$c" "stalwart-cli-$a-unknown-linux-gnu.tar.xz" "${PIN[CLI_SHA256_$u]}" \
+      "$GITHUB/cli/releases/download/v$c/stalwart-cli-$a-unknown-linux-gnu.tar.xz"
+  fi
+  if [ ! -f "$(webui_path)" ]; then
+    webui=1; fetch webui "${PIN[WEBUI_VERSION]}" webui.zip "${PIN[WEBUI_SHA256]}" "$GITHUB/webui/releases/download/v${PIN[WEBUI_VERSION]}/webui.zip"
+  fi
+  if [ ! -f "$(rules_path)" ]; then
+    rules=1; fetch spam-filter "${PIN[SPAM_RULES_VERSION]}" spam-filter-rules.json.gz "${PIN[SPAM_RULES_SHA256]}" \
+      "$GITHUB/spam-filter/releases/download/v${PIN[SPAM_RULES_VERSION]}/spam-filter-rules.json.gz"
+  fi
+  mkdir -p "$OPT/releases" "$OPT/share"; chmod 755 "$OPT" "$OPT/releases" "$OPT/share"
+  if [ -n "$binaries" ]; then
+    rm -rf "$dir.new"; mkdir -p "$dir.new"
+    tar -xzf "$TMP/stalwart-$a-unknown-linux-gnu.tar.gz" -C "$dir.new" --no-same-owner stalwart
+    tar -xJf "$TMP/stalwart-cli-$a-unknown-linux-gnu.tar.xz" -C "$dir.new" --no-same-owner --strip-components=1 \
+      "stalwart-cli-$a-unknown-linux-gnu/stalwart-cli"
+    chown -R root:root "$dir.new"; chmod 755 "$dir.new" "$dir.new/stalwart" "$dir.new/stalwart-cli"
+    printf '%s\n' "$pins" > "$dir.new/.pins"
+    rm -rf "$dir"; mv "$dir.new" "$dir"
+  fi
+  if [ -n "$webui" ]; then write_file 644 "$(webui_path)" < "$TMP/webui.zip"; fi
+  if [ -n "$rules" ]; then write_file 644 "$(rules_path)" < "$TMP/spam-filter-rules.json.gz"; fi
+}
+webui_path() { echo "$OPT/share/webui-${PIN[WEBUI_VERSION]}-${PIN[WEBUI_SHA256]:0:12}.zip"; }
+rules_path() { echo "$OPT/share/spam-rules-${PIN[SPAM_RULES_VERSION]}-${PIN[SPAM_RULES_SHA256]:0:12}.json.gz"; }
+switch_release() { ln -sfn "releases/$1" "$OPT/current.new"; mv -Tf "$OPT/current.new" "$OPT/current"; echo "$1" > "$STATE/version"; }
+current_version() { local l; l=$(readlink "$OPT/current" 2>/dev/null) || return 0; echo "${l##*/}"; }
+
+# ------------------------------------------------------- talking to the server
+AUTH_USER='' AUTH_PASS='' NS_PID=''
+in_ns() { if [ -n "$NS_PID" ]; then nsenter -t "$NS_PID" -n -- "$@"; else "$@"; fi; }
+cli() { # credentials travel in the environment, never in arguments
+  (
+    export STALWART_URL=$API NO_COLOR=1 HOME=/var/lib/mailctl
+    unset STALWART_USER STALWART_PASSWORD STALWART_TOKEN
+    if [ -n "$AUTH_USER" ]; then export STALWART_USER=$AUTH_USER STALWART_PASSWORD=$AUTH_PASS
+    else STALWART_TOKEN=$(cat "$TOKEN_FILE") || exit 1; export STALWART_TOKEN; fi
+    in_ns "$OPT/current/stalwart-cli" "$@"
+  )
+}
+server_pid() { systemctl show -P MainPID "$1" 2>/dev/null || echo 0; }
+wait_api() { # UNIT
+  local i
+  for ((i = 0; i < 300; i++)); do
+    if [ -n "$NS_PID" ]; then NS_PID=$(server_pid "$1"); fi
+    if [ "$NS_PID" != 0 ] && cli get SystemSettings >/dev/null 2>&1; then return 0; fi
+    systemctl is-failed -q "$1" && break
+    sleep 0.2
+  done
+  journalctl -u "$1" -n 15 --no-pager -o cat >&2 || true
+  return 1
+}
+reload_settings() { cli create Action/ReloadSettings --json '{}' >/dev/null; }
+apply_plan() { cli apply --stdin --quiet >&2; }
+domain_id() { cli query Domain --json | jq -r --arg n "$1" 'select(.name == $n).id' | head -n 1; }
+domain_names() { cli query Domain --json | jq -r .name | sort; }
+account_id() { cli query Account --fields emailAddress --json | jq -r --arg n "$1" 'select(.emailAddress == $n).id' | head -n 1; }
+
+service_unit() {
+  cat <<EOF
+# Written by mailctl
+[Unit]
+Description=Stalwart mail server
+Wants=network-online.target
+After=network-online.target unbound.service
+Conflicts=postfix.service sendmail.service exim4.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=stalwart
+Group=stalwart
+ExecStart=$OPT/current/stalwart --config=/etc/stalwart/config.json
+ExecReload=/bin/kill -HUP \$MAINPID
+KillMode=process
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=90
+LimitNOFILE=65536
+MemoryMax=80%
+CacheDirectory=stalwart
+CacheDirectoryMode=0700
+SyslogIdentifier=stalwart
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
+NoNewPrivileges=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=$DATA $SPOOL
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+# In isolation the server runs with a network of its own: every listener works,
+# nothing outside the machine can reach it and it can reach nobody.
+start_isolated() { # [ENV=VALUE...]
+  mkdir -p "${ISOLATE%/*}"; chmod 755 "${ISOLATE%/*}"
+  { echo "[Service]"; echo "PrivateNetwork=yes"; local e; for e in "$@"; do echo "Environment=$e"; done; } | write_file 644 "$ISOLATE"
+  systemctl daemon-reload
+  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  systemctl restart "$UNIT" || { NS_PID=''; return 1; }
+  NS_PID=$(server_pid "$UNIT")
+  wait_api "$UNIT"
+}
+remove_isolation() {
+  NS_PID=''
+  if [ -e "$ISOLATE" ]; then rm -f "$ISOLATE"; rmdir "${ISOLATE%/*}" 2>/dev/null || true; systemctl daemon-reload; fi
+}
+start_public() {
+  remove_isolation
+  systemctl enable -q "$UNIT"
+  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  systemctl restart "$UNIT" || return 1
+  wait_api "$UNIT"
+}
+health_check() { # works in isolation and in public
+  local g i
+  for ((i = 0; i < 50; i++)); do
+    g=$(in_ns timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/25; IFS= read -r -t 8 l <&3; printf "%s" "$l"' 2>/dev/null) || g=''
+    [[ $g == 220* ]] && break; sleep 0.2
+  done
+  [[ $g == 220* ]] || { bad "SMTP does not answer on port 25"; return 1; }
+  g=$(printf 'a LOGOUT\r\n' | in_ns timeout 15 openssl s_client -quiet -connect 127.0.0.1:993 2>/dev/null) || true
+  [[ $g == '* OK'* ]] || { bad "IMAP does not answer on port 993"; return 1; }
+  g=$(printf 'QUIT\r\n' | in_ns timeout 15 openssl s_client -quiet -connect 127.0.0.1:465 2>/dev/null) || true
+  [[ $g == 220* ]] || { bad "SMTP submission does not answer on port 465"; return 1; }
+  in_ns curl -fsSk --max-time 15 -o /dev/null https://127.0.0.1/healthz/live || { bad "HTTPS does not answer on port 443"; return 1; }
+  [ -n "$(domain_id "${CFG[DOMAIN]}")" ] || { bad "the domain ${CFG[DOMAIN]} is missing from the database"; return 1; }
+}
+
+# -------------------------------------------------------------------- checks
+preflight() {
+  local fails=0 id ver mem disk p who listeners a
+  step "Checking this machine"
+  if ! skipped os; then
+    id=$(. /etc/os-release; echo "$ID") ver=$(. /etc/os-release; echo "$VERSION_ID")
+    case "$id $ver" in
+      'ubuntu 24.04'|'ubuntu 26.04') ok "Ubuntu $ver" ;;
+      *) bad "$id $ver is not supported: Ubuntu 24.04 or 26.04 is needed (os)"; fails=1 ;;
+    esac
+    if [ ! -d /run/systemd/system ]; then bad "systemd is not running (os)"; fails=1; fi
+  fi
+  if ! skipped arch; then
+    case $(arch) in x86_64|aarch64) ok "processor $(arch)" ;; *) bad "processor $(arch) is not supported (arch)"; fails=1 ;; esac
+  fi
+  if ! skipped memory; then
+    mem=$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo)
+    if [ "$mem" -lt 900 ]; then bad "$mem MB of memory: at least 1 GB is needed, 4 GB recommended (memory)"; fails=1
+    elif [ "$mem" -lt 3500 ]; then warn "$mem MB of memory: caches will be reduced, 4 GB is recommended"
+    else ok "$mem MB of memory"; fi
+  fi
+  if ! skipped disk; then
+    disk=$(df -Pm /var | awk 'NR==2 {print int($4/1024)}')
+    if [ "$disk" -lt 5 ]; then bad "$disk GB free in /var: at least 5 GB is needed (disk)"; fails=1
+    elif [ "$disk" -lt 30 ]; then warn "$disk GB free in /var: 40 GB is recommended"
+    else ok "$disk GB free in /var"; fi
+  fi
+  if ! skipped ports; then
+    listeners=$(ss -Hltnp 2>/dev/null) a=0
+    for p in $MAIL_PORTS 8080; do
+      who=$(awk -v p=":$p" 'substr($4, length($4)-length(p)+1) == p' <<<"$listeners" | grep -v '"stalwart"' | sed -n 's/.*(("\([^"]*\)".*/\1/p' | head -n 1) || true
+      if [ -n "$who" ]; then bad "port $p is already used by $who (ports)"; fails=1; a=1; fi
+    done
+    if [ "$a" = 0 ]; then ok "ports ${MAIL_PORTS// /, } and 8080 are free"; fi
+  fi
+  if [ -e "$DATA/CURRENT" ] && [ ! -d "$STATE" ]; then bad "$DATA already holds a Stalwart database that mailctl did not create"; fails=1; fi
+  if ! skipped outbound25 && [ -z "${CFG[SMARTHOST_HOST]:-}" ]; then
+    if outbound25; then ok "outgoing port 25 is open"
+    else warn "outgoing port 25 looks blocked: ask your hosting provider to open it, or set SMARTHOST_HOST"; fi
+  fi
+  [ "$fails" = 0 ] || die "this machine is not ready; fix the points above (a check can be skipped with --skip-check NAME)"
+}
+outbound25() {
+  local h
+  # by IPv4 address: broken IPv6 must not look like a blocked port
+  for h in $(getent ahostsv4 gmail-smtp-in.l.google.com mx1.smtp.goog | awk '{print $1}' | sort -u | head -n 3); do
+    if timeout 6 bash -c "exec 3<>/dev/tcp/$h/25; IFS= read -r -t 5 l <&3; [[ \$l == 220* ]]" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------------ DNS
+declare -A NS_CACHE=()
+dns_server_for() { # sets DNS_AT to an authoritative server for NAME, or empty
+  local z=${1%.} ns ip
+  DNS_AT=$(cfg DNS_CHECK_SERVER); [ -z "$DNS_AT" ] || return 0
+  while [[ $z == *.* ]]; do
+    if [ -n "${NS_CACHE[$z]+x}" ]; then DNS_AT=${NS_CACHE[$z]}; [ -z "$DNS_AT" ] || return 0
+    else
+      NS_CACHE[$z]=''
+      for ns in $(dig +short +time=3 +tries=2 NS "$z" 2>/dev/null | grep '\.$' | head -n 3); do
+        ip=$(dig +short +time=3 +tries=2 A "$ns" 2>/dev/null | grep -E '^[0-9.]+$' | head -n 1) || true
+        if [ -n "$ip" ] && dig +short +time=3 +tries=1 SOA "$z" "@$ip" 2>/dev/null | grep -q '^[^;]'; then
+          NS_CACHE[$z]=$ip DNS_AT=$ip; return 0
+        fi
+      done
+    fi
+    z=${z#*.}
+  done
+}
+dnsq() { # NAME TYPE -> values, one per line; TXT strings joined and unquoted
+  local DNS_AT=''; dns_server_for "$1"
+  dig +short +time=3 +tries=2 "$2" "$1" ${DNS_AT:+"@$DNS_AT"} 2>/dev/null | grep -v '^;' |
+    if [ "$2" = TXT ]; then sed -e 's/" "//g' -e 's/^"//' -e 's/"$//'; else cat; fi || true
+}
+resolves_here() { # NAME
+  local a last
+  for a in A AAAA; do
+    last=$(dnsq "$1" "$a" | tail -n 1)
+    if [[ $last == *. ]]; then last=$(dig +short +time=3 "$a" "$last" 2>/dev/null | tail -n 1) || true; fi
+    [ -n "$last" ] || continue
+    [ "$last" = "$(cfg PUBLIC_IPV4)" ] || [ "$last" = "$(cfg PUBLIC_IPV6)" ] || return 1
+    [ "$a" = A ] && return 0
+  done
+  [ -n "$last" ]
+}
+reverse_ok() { # IP -> PTR is the mail host
+  [ -n "$1" ] && dig +short +time=3 +tries=2 -x "$1" 2>/dev/null | grep -qixF "${CFG[HOSTNAME_FQDN]}."
+}
+dmarc_policy() { cat "$STATE/dmarc" 2>/dev/null || echo none; }
+zone() { # DOMAIN -> records, one per line, absolute names
+  local d=$1 h=${CFG[HOSTNAME_FQDN]} id spf='v=spf1 mx -all' host_spf='v=spf1 a -all'
+  id=$(domain_id "$d"); [ -n "$id" ] || die "domain $d is not on this server"
+  if [ -n "$(cfg SMARTHOST_SPF)" ]; then spf="v=spf1 mx $(cfg SMARTHOST_SPF) -all"; fi
+  if [ "$d" = "${CFG[DOMAIN]}" ]; then
+    if [ -n "$(cfg PUBLIC_IPV4)" ]; then echo "$h. IN A $(cfg PUBLIC_IPV4)"; fi
+    if [ -n "$(cfg PUBLIC_IPV6)" ]; then echo "$h. IN AAAA $(cfg PUBLIC_IPV6)"; fi
+  fi
+  cli get Domain "$id" --json | jq -r .dnsZoneFile | awk '
+    inside { if ($0 ~ /^[[:space:]]*\)/) { print buf; inside = 0 } else { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); buf = buf " " $0 } next }
+    /\([[:space:]]*$/ { sub(/[[:space:]]*\([[:space:]]*$/, ""); buf = $0; inside = 1; next }
+    /^[[:space:]]*$/ || /^;/ { next }
+    { print }' |
+  while IFS= read -r l; do
+    case $l in
+      "_dmarc.$d. "*) echo "_dmarc.$d. IN TXT \"v=DMARC1; p=$(dmarc_policy); rua=mailto:postmaster@$d\"" ;;
+      "$d. IN TXT \"v=spf1"*) echo "$d. IN TXT \"$spf\"" ;;
+      "$h. IN TXT \"v=spf1"*) echo "$h. IN TXT \"$host_spf\"" ;;
+      _pop3s*|_sieve*|*' IN CAA '*) ;;
+      # these change with every certificate: typed in by hand they would soon stop incoming mail
+      *' IN TLSA '*) if [ "$(cfg KEEP_DNS_TOKEN)" = yes ] && [ -n "$(cfg DNS_PROVIDER)$(cfg DNS_PROVIDER_FILE)" ]; then echo "$l"; fi ;;
+      *) echo "$l" ;;
+    esac
+  done
+}
+required_record() { # NAME TYPE DOMAIN
+  case "$2 $1" in
+    "A "*|"AAAA "*|"MX "*|"TXT $3."|"TXT _dmarc.$3."|"TXT "*"._domainkey.$3.") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+compare_record() { # NAME TYPE VALUE -> prints ok, MISSING or WRONG
+  local name=$1 type=$2 want=$3 live
+  live=$(dnsq "$name" "$type")
+  if [ "$type" = TXT ]; then
+    want=$(sed -e 's/" "//g' -e 's/^"//' -e 's/"$//' <<<"$want")
+    case $want in
+      v=spf1*)   live=$(grep -i '^v=spf1' <<<"$live") || true ;;
+      v=DMARC1*) live=$(grep -i '^v=DMARC1' <<<"$live") || true ;;
+    esac
+  fi
+  [ -n "$live" ] || { echo MISSING; return 0; }
+  if [ "$(wc -l <<<"$live")" -gt 1 ] && [[ $want == v=* ]]; then echo WRONG; return 0; fi
+  case "$type $want" in
+    "MX "*)
+      # our host must be there and nothing may be preferred to it
+      sort -n <<<"$live" | head -n 1 | grep -qixF "${want#* }" <(sort -n <<<"$live" | head -n 1 | sed 's/^[0-9]* //') && echo ok || echo WRONG ;;
+    "TXT v=DKIM1"*)
+      [ "$(sed -n 's/.*p=\([^;]*\).*/\1/p' <<<"$live" | tr -d ' ')" = "$(sed -n 's/.*p=\([^;]*\).*/\1/p' <<<"$want" | tr -d ' ')" ] && echo ok || echo WRONG ;;
+    "TXT v=DMARC1"*)
+      # reports may go elsewhere, but the policy must be the one chosen here
+      [[ $live =~ \;\ *p\ *=\ *$(dmarc_policy)\ *(\;|$) ]] && echo ok || echo WRONG ;;
+    "TXT v=spf1"*)
+      if [ "$live" = "$want" ] || { [[ " $live " =~ \ \+?(mx|ip4:$(sed 's/\./\\./g' <<<"$(cfg PUBLIC_IPV4 none)")|a:${CFG[HOSTNAME_FQDN]//./\\.})\  ]] &&
+        { [ -z "$(cfg SMARTHOST_SPF)" ] || [[ " $live " == *" $(cfg SMARTHOST_SPF) "* ]]; }; }; then echo ok; else echo WRONG; fi ;;
+    "CNAME "*) grep -qixF "$want" <<<"$live" && echo ok || echo WRONG ;;
+    *) grep -qixF -- "$want" <<<"$live" && echo ok || echo WRONG ;;
+  esac
+}
+dns_check() { # prints one line per record; 0 only when the required ones are fine
+  local d rec name type value state note rc=0 waiting
+  waiting=" $(cli query DkimSignature --json | jq -r 'select(.stage == "pending").selector' | tr '\n' ' ')"
+  for d in $(domain_names); do
+    while IFS= read -r rec; do
+      read -r name _ type value <<<"$rec"
+      state=$(compare_record "$name" "$type" "$value"); note=''
+      if [ "$state" != ok ]; then if required_record "$name" "$type" "$d" && [[ $waiting != *" ${name%%.*} "* ]]; then rc=1; else note=' (optional)'; fi; fi
+      printf '%-8s%s %s%s\n' "$state" "$type" "$name" "$note"
+    done < <(zone "$d")
+  done
+  return "$rc"
+}
+dns_show() {
+  local d rec
+  # shellcheck disable=SC2016
+  echo '$TTL 3600'
+  echo "; Records for ${CFG[HOSTNAME_FQDN]}, written by mailctl $MAILCTL_VERSION"
+  echo "; Reverse DNS (PTR) is set at the hosting provider, not in this zone:"
+  if [ -n "$(cfg PUBLIC_IPV4)" ]; then echo ";   $(cfg PUBLIC_IPV4) -> ${CFG[HOSTNAME_FQDN]}"; fi
+  if [ -n "$(cfg PUBLIC_IPV6)" ]; then echo ";   $(cfg PUBLIC_IPV6) -> ${CFG[HOSTNAME_FQDN]}"; fi
+  for d in ${1:-$(domain_names)}; do echo "; --- $d"; zone "$d"; done
+}
+
+# DNS automation through Stalwart's own provider support.
+dns_records_to_publish() { # JSON set without anything that would replace foreign records
+  local d=${CFG[DOMAIN]} set='dkim tlsRpt' x live
+  if [ "${CFG[TAKE_OVER_DNS]}" = yes ]; then set='mx spf dkim tlsRpt mtaSts srv autoConfig autoConfigLegacy autoDiscover'
+  else
+    live=$(dnsq "$d" MX)
+    if [ -z "$live" ] || grep -qixF "${CFG[HOSTNAME_FQDN]}." <(sed 's/^[0-9]* //' <<<"$live"); then
+      set+=' mx mtaSts'
+      if [ -z "$(dnsq "$d" TXT | grep -i '^v=spf1')" ]; then set+=' spf'
+      else warn "$d already has an SPF record; it was left alone. Compare it with: mailctl dns show"; fi
+    else warn "$d already receives mail elsewhere; MX, SPF and MTA-STS were left alone (TAKE_OVER_DNS=yes replaces them)"; fi
+    if [ -z "$(dnsq "_imaps._tcp.$d" SRV)$(dnsq "_submissions._tcp.$d" SRV)" ]; then set+=' srv'; else warn "existing SRV records were left alone"; fi
+    x=$(dnsq "autodiscover.$d" CNAME)$(dnsq "autodiscover.$d" A)$(dnsq "autoconfig.$d" CNAME)$(dnsq "autoconfig.$d" A)
+    if [ -z "$x" ]; then set+=' autoConfig autoConfigLegacy autoDiscover'; else warn "existing autoconfig/autodiscover records were left alone"; fi
+  fi
+  # Stalwart writes a fixed SPF; with a relay the user's own value is needed.
+  if [ -n "$(cfg SMARTHOST_SPF)" ]; then set=${set/ spf/}; warn "add the SPF record by hand: it must include the relay (mailctl dns show)"; fi
+  if [ "${CFG[KEEP_DNS_TOKEN]}" = yes ]; then set+=' tlsa'; fi
+  tr ' ' '\n' <<<"$set" | jq -Rnc '[inputs | select(. != "")] | map({(.): true}) | add'
+}
+forget_dns_provider() {
+  local id did
+  did=$(domain_id "${CFG[DOMAIN]}")
+  jq -nc '{dnsManagement: {"@type": "Manual"}}' | cli update Domain "$did" --stdin >/dev/null
+  for id in $(cli query DnsServer --json | jq -r .id); do cli delete DnsServer --ids "$id" >/dev/null; done
+}
+publish_dns() {
+  local value sid did records i t failed
+  [ -n "$(cfg DNS_PROVIDER)$(cfg DNS_PROVIDER_FILE)" ] || return 0
+  [ ! -e "$STATE/dns-published" ] || return 0
+  step "Writing DNS records through the DNS provider"
+  if [ -n "$(cfg DNS_PROVIDER_FILE)" ]; then value=$(jq -c '. + {description: "mailctl"}' "${CFG[DNS_PROVIDER_FILE]}") || die "DNS_PROVIDER_FILE is not valid JSON"
+  else value=$(jq -Rnc --arg t "${CFG[DNS_PROVIDER]}" '{"@type": $t, description: "mailctl", secret: {"@type": "Value", secret: input}}' <<<"${CFG[DNS_TOKEN]}"); fi
+  forget_dns_provider
+  records=$(dns_records_to_publish)
+  if ! t=$(cli create "DnsServer/$(jq -r '."@type"' <<<"$value")" --stdin <<<"$(jq -c 'del(."@type")' <<<"$value")" 2>&1); then
+    warn "the DNS provider settings were refused: $(tail -n 3 <<<"$t")"; return 1
+  fi
+  sid=$(cli query DnsServer --json | jq -r .id | head -n 1) did=$(domain_id "${CFG[DOMAIN]}")
+  jq -nc --arg s "$sid" --argjson r "$records" '{dnsManagement: {"@type": "Automatic", dnsServerId: $s, publishRecords: $r}}' |
+    cli update Domain "$did" --stdin >/dev/null || { warn "automatic DNS could not be enabled"; return 1; }
+  for ((i = 0; i < 90; i++)); do
+    sleep 1
+    t=$(cli query Task --json | jq -c 'select(."@type" == "DnsManagement")') || t=''
+    failed=$(jq -r 'select(.status."@type" == "Failed" or .status == "Failed") | .id' <<<"$t" | head -n 1)
+    [ -n "$t" ] && [ -z "$failed" ] || break
+  done
+  if [ -n "$t" ]; then
+    if [ -n "$failed" ]; then warn "DNS provider: $(cli get Task "$failed" --json | jq -r '.status.failureReason // "failed"')"; fi
+    warn "the records were not all written; the token is kept so that 'mailctl install' can retry"; return 1
+  fi
+  : > "$STATE/dns-published"
+  ok "DNS records written"
+  if [ "${CFG[KEEP_DNS_TOKEN]}" = no ]; then
+    forget_dns_provider
+    unset 'CFG[DNS_TOKEN]' 'CFG[DNS_PROVIDER]' 'CFG[DNS_PROVIDER_FILE]'; save_config
+    # a restart also rewrites the database log that still holds the token
+    systemctl restart "$UNIT" && wait_api "$UNIT" || return 1
+    ok "DNS token removed from this server; delete it at the DNS provider too"
+  fi
+  warn "still to add by hand: the A/AAAA records of ${CFG[HOSTNAME_FQDN]} and the DMARC record (mailctl dns show)"
+}
+
+# ----------------------------------------------------------------- installing
+install_packages() {
+  local pkgs=(ca-certificates curl jq openssl xz-utils python3 bind9-dnsutils iproute2 util-linux restic unattended-upgrades) p missing=()
+  if [ "$(cfg FIREWALL yes)" = yes ]; then pkgs+=(ufw); fi
+  if use_unbound; then
+    pkgs+=(unbound dns-root-data)
+    # keep the machine's own resolver settings as they are
+    if ! dpkg-query -W -f='${Status}' unbound 2>/dev/null | grep -q 'ok installed'; then systemctl mask -q unbound-resolvconf.service 2>/dev/null || true; fi
+  fi
+  for p in "${pkgs[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p"); done
+  # all of them, not only the missing ones: an old dns-root-data has an expired DNSSEC root key
+  if [[ " ${missing[*]} " == *' unbound '* ]]; then mkdir -p "$STATE"; : > "$STATE/unbound-ours"; fi
+  if [ "${#missing[@]}" -gt 0 ] || [ ! -e "$STATE/bootstrapped" ]; then
+    local apt=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -q -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confold)
+    tmpdir
+    if ! { "${apt[@]}" update && "${apt[@]}" install -y --no-install-recommends "${pkgs[@]}"; } > "$TMP/apt.log" 2>&1 < /dev/null; then
+      tail -n 15 "$TMP/apt.log" >&2; die "installing packages failed"
+    fi
+  fi
+  if [ ! -e /etc/apt/apt.conf.d/20auto-upgrades ]; then
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_file 644 /etc/apt/apt.conf.d/20auto-upgrades
+  fi
+  ok "packages ready"
+}
+use_unbound() { # yes when it is ours already or when port 53 on loopback is free
+  if [ -e /etc/unbound/unbound.conf.d/mailctl.conf ]; then return 0; fi
+  if dpkg-query -W -f='${Status}' unbound 2>/dev/null | grep -q 'ok installed'; then return 0; fi
+  ! ss -Hlnut | awk '{print $5}' | grep -qE '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]):53$'
+}
+setup_resolver() {
+  if ! command -v unbound >/dev/null; then warn "port 53 is taken, so the system resolver is used: no DANE, weaker spam checks"; return 0; fi
+  if [ -e "$STATE/unbound-ours" ]; then systemctl enable -q unbound; fi
+  if [ -e "$STATE/unbound-ours" ] && [ ! -e /etc/unbound/unbound.conf.d/mailctl.conf ]; then
+    printf '# Written by mailctl\nserver:\n  cache-max-negative-ttl: 60\n  prefetch: yes\n' | write_file 644 /etc/unbound/unbound.conf.d/mailctl.conf
+    systemctl restart unbound || true
+  fi
+  if resolver_ok; then ok "local DNS resolver with DNSSEC"; else warn "the local resolver does not work here (outgoing DNS blocked?); using the system resolver, without DANE"; fi
+}
+resolver_ok() {
+  local i
+  command -v unbound >/dev/null || return 1
+  for i in 1 2 3; do
+    if dig +time=4 +tries=1 @127.0.0.1 . SOA 2>/dev/null | grep -q 'status: NOERROR'; then return 0; fi; sleep "$i"
+  done
+  return 1
+}
+prepare_system() {
+  if ! id -u stalwart >/dev/null 2>&1; then useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin --user-group stalwart; fi
+  mkdir -p "$STATE" /etc/stalwart "$DATA" "$BACKUPS" "$SPOOL" /var/lib/mailctl
+  chmod 700 "$ETC" "$STATE" /var/lib/mailctl; chmod 755 /etc/stalwart; chmod 711 "$BACKUPS"
+  chown stalwart:stalwart "$DATA" "$SPOOL"; chmod 700 "$DATA" "$SPOOL"
+  echo "{\"@type\":\"RocksDb\",\"path\":\"$DATA/\"}" | write_file 644 /etc/stalwart/config.json
+  service_unit | write_file 644 "$UNIT_DIR/$UNIT"
+  write_timers
+  if [ -n "$(cfg ACME_CA_FILE)" ]; then
+    awk -v d=/usr/local/share/ca-certificates '/-----BEGIN CERTIFICATE-----/ {n++} n {print > (d "/mailctl-acme-" n ".crt")}' "${CFG[ACME_CA_FILE]}"
+    chmod 644 /usr/local/share/ca-certificates/mailctl-acme-*.crt; update-ca-certificates >/dev/null 2>&1
+  fi
+  systemctl daemon-reload
+}
+install_self() {
+  local me=${BASH_SOURCE[0]}
+  [ -f "$me" ] || die "save mailctl to a file and run that file"
+  if [ "$(readlink -f "$me")" != "$SELF" ]; then write_file 755 "$SELF" < "$me"; fi
+}
+write_timers() {
+  local n cmd when
+  while IFS='|' read -r n cmd when; do
+    printf '# Written by mailctl\n[Unit]\nDescription=mailctl %s\nAfter=network-online.target stalwart.service\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart=%s %s\nSuccessExitStatus=1 3\n' \
+      "$n" "$SELF" "$cmd" | write_file 644 "$UNIT_DIR/mailctl-$n.service"
+    printf '# Written by mailctl\n[Unit]\nDescription=mailctl %s\n\n[Timer]\n%s\n\n[Install]\nWantedBy=timers.target\n' "$n" "$when" | tr '~' '\n' | write_file 644 "$UNIT_DIR/mailctl-$n.timer"
+  done <<'EOF'
+activate|activate --auto|OnActiveSec=5min~OnUnitActiveSec=10min
+backup|backup --scheduled|OnCalendar=*-*-* 03:20:00~RandomizedDelaySec=10min~Persistent=true
+doctor|doctor --notify|OnCalendar=*-*-* 08:00:00~RandomizedDelaySec=15min~Persistent=true
+EOF
+}
+
+listen_address() { if grep -qs . /proc/net/if_inet6; then echo '[::]'; else echo 0.0.0.0; fi; }
+settings_plan() { # settings that mailctl owns; safe to apply again
+  local l mem resolver
+  l=$(listen_address) mem=$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  if resolver_ok; then resolver='{"@type":"Custom","servers":{"0":{"address":"127.0.0.1","port":53,"protocol":"udp"},"1":{"address":"127.0.0.1","port":53,"protocol":"tcp"}}}'; else resolver='{"@type":"System"}'; fi
+  jq -nc --arg host "${CFG[HOSTNAME_FQDN]}" --arg domain "${CFG[DOMAIN]}" --arg l "$l" \
+    --arg webui "file://$(webui_path)" --arg rules "file://$(rules_path)" --arg cache "$CACHE/webui" '
+    def upd($o; $v): {"@type": "update", object: $o, value: $v};
+    def ups($o; $m; $v): {"@type": "upsert", object: $o, matchOn: $m, value: $v};
+    ups("Domain"; ["name"]; {main: {name: $domain,
+      dkimManagement: {"@type": "Automatic", algorithms: {Dkim1RsaSha256: true, Dkim1Ed25519Sha256: true}, rsaKeySize: "rsa2048"}}}),
+    upd("SystemSettings"; {defaultHostname: $host, defaultDomainId: "#main",
+      services: ({caldav: 0, carddav: 0, imap: 0, jmap: 0, smtp: 0} | map_values({cleartext: false}))}),
+    ups("NetworkListener"; ["name"]; {
+      smtp:  {name: "smtp",        bind: {"\($l):25":  true}, protocol: "smtp"},
+      subs:  {name: "submissions", bind: {"\($l):465": true}, protocol: "smtp", implicitTls: true},
+      imaps: {name: "imaps",       bind: {"\($l):993": true}, protocol: "imap", implicitTls: true},
+      https: {name: "https",       bind: {"\($l):443": true}, protocol: "http", implicitTls: true},
+      local: {name: "local-admin", bind: {"127.0.0.1:8080": true}, protocol: "http", useTls: false}}),
+    ups("Application"; ["description"]; {ui: {description: "Stalwart Web Interface", resourceUrl: $webui, unpackDirectory: $cache,
+      urlPrefix: {"/admin": true, "/account": true}}}),
+    upd("SpamSettings"; {spamFilterRulesUrl: $rules}),
+    upd("Search"; {indexEmailFields: {from: true, to: true, cc: true, bcc: true, subject: true, body: true}}),
+    upd("Http"; {enableHsts: true, allowedEndpoints: {match: {"0": {if: "path == '\''/auth/register'\''", then: "403"}}, else: "200"}}),
+    upd("Security"; {authBanPeriod: 86400000}),
+    # 25 messages an hour from one domain to one mailbox: not for our own signed-in users
+    ups("MtaInboundThrottle"; ["description"]; {own: {description: "Sender address to recipient throttle", key: {senderDomain: true, rcpt: true},
+      match: {else: "is_empty(authenticated_as)"}, rate: {count: 25, period: 3600000}}})'
+  jq -nc --argjson r "$resolver" '{"@type": "update", object: "DnsResolver", value: $r}'
+  if ver_ge "${PIN[STALWART_VERSION]}" 1.2.2; then
+    jq -nc --arg p "$SPOOL" '{"@type": "update", object: "DataRetention", value: {backupTarget: {"@type": "FileSystem", path: $p}, backupVerify: "full",
+      backupSchedule: {"@type": "Weekly", day: 0, hour: 1, minute: 0}}}'
+  fi
+  if [ "$mem" -lt 3500 ]; then
+    jq -nc '{"@type": "update", object: "Cache", value: {messages: 67108864, messagesLarge: 33554432, groupwareLarge: 33554432}}'
+    jq -nc '{"@type": "update", object: "SystemSettings", value: {maxBufferedMemory: 134217728}}'
+  fi
+}
+accounts_plan() { # reads the pending credentials
+  jq -Rnc --arg domain "${CFG[DOMAIN]}" --arg user "${CFG[FIRST_USER]}" '
+    [inputs] as $p |
+    def pw($s): {"0": {"@type": "Password", secret: $s}};
+    {"@type": "upsert", object: "Domain", matchOn: ["name"], value: {main: {name: $domain}}},
+    {"@type": "upsert", object: "Account", matchOn: ["name", "domainId"], value: {
+      admin: {"@type": "User", name: "admin", domainId: "#main", description: "Server administrator", roles: {"@type": "Admin"}, credentials: pw($p[0])},
+      first: {"@type": "User", name: $user, domainId: "#main", credentials: pw($p[1]),
+              aliases: {"0": {name: "postmaster", domainId: "#main"}, "1": {name: "abuse", domainId: "#main"}}}}}' < "$STATE/pending"
+}
+tracer_plan() { echo '{"@type":"upsert","object":"Tracer","matchOn":["@type"],"value":{"t":{"@type":"Stdout","enable":true,"level":"info","ansi":false,"multiline":false,"lossy":false}}}'; }
+
+stop_setup_unit() {
+  if [ -e /run/mailctl-setup.env ]; then
+    systemctl stop mailctl-setup.service 2>/dev/null || true
+    systemctl reset-failed mailctl-setup.service 2>/dev/null || true
+    rm -f /run/mailctl-setup.env
+  fi
+}
+run_recovery() { # starts the server in recovery mode, cut off from every network
+  local pw; stop_setup_unit; systemctl stop "$UNIT" 2>/dev/null || true
+  pw=$(random_password)
+  printf 'STALWART_RECOVERY_MODE=1\nSTALWART_RECOVERY_MODE_BIND=127.0.0.1\nSTALWART_RECOVERY_ADMIN=mailctl-setup:%s\n' "$pw" | write_file 600 /run/mailctl-setup.env
+  systemd-run -q --unit=mailctl-setup.service -p Type=notify -p User=stalwart -p PrivateNetwork=yes -p PrivateTmp=yes \
+    -p UMask=0077 -p NoNewPrivileges=yes -p TimeoutStartSec=300 -p KillSignal=SIGINT -p EnvironmentFile=/run/mailctl-setup.env \
+    "$OPT/current/stalwart" --config=/etc/stalwart/config.json || return 1
+  AUTH_USER=mailctl-setup AUTH_PASS=$pw NS_PID=$(server_pid mailctl-setup.service)
+  wait_api mailctl-setup.service
+}
+bootstrap() {
+  [ ! -e "$STATE/bootstrapped" ] || return 0
+  step "Configuring the server (no network access yet)"
+  if [ ! -s "$STATE/pending" ]; then { random_password; random_password; } | write_file 600 "$STATE/pending"; fi
+  run_recovery || die "the server did not start for its first configuration"
+  { settings_plan; tracer_plan; accounts_plan; } | apply_plan || die "the configuration was refused"
+  AUTH_USER='' AUTH_PASS='' NS_PID=''; stop_setup_unit
+  AUTH_USER=admin@${CFG[DOMAIN]} AUTH_PASS=$(head -n 1 "$STATE/pending")
+  start_isolated || die "the server did not start with its new configuration"
+  new_api_token
+  AUTH_USER='' AUTH_PASS=''
+  apply_routes
+  health_check || die "the server failed its health check"
+  settings_plan | sha256sum > "$STATE/settings"
+  : > "$STATE/bootstrapped"
+  ok "server configured"
+}
+new_api_token() {
+  local id out
+  for id in $(cli query ApiKey --json 2>/dev/null | jq -r 'select(.description == "mailctl").id'); do cli delete ApiKey --ids "$id" >/dev/null || true; done
+  out=$(cli create ApiKey --json '{"description":"mailctl","permissions":{"@type":"Inherit"},"allowedIps":{"127.0.0.1":true}}')
+  grep -oE 'API_[A-Za-z0-9_-]+' <<<"$out" | head -n 1 | write_file 600 "$TOKEN_FILE"
+  [ -s "$TOKEN_FILE" ] || die "could not create the management key"
+}
+apply_routes() { # address family for outgoing mail, and the optional relay
+  local strategy=v4Only id cur route="'mx'"
+  if reverse_ok "$(cfg PUBLIC_IPV6)"; then strategy=v4ThenV6; fi
+  id=$(cli query MtaRoute --json | jq -r 'select(.name == "mx").id')
+  cur=$(cli get MtaRoute "$id" --json | jq -r .ipLookupStrategy)
+  if [ "$cur" != "$strategy" ]; then jq -nc --arg s "$strategy" '{ipLookupStrategy: $s}' | cli update MtaRoute "$id" --stdin >/dev/null; fi
+  if [ -n "$(cfg SMARTHOST_HOST)" ]; then
+    route="'smarthost'"
+    printf '%s' "$(cfg SMARTHOST_PASSWORD)" | jq -Rsc --arg h "${CFG[SMARTHOST_HOST]}" --argjson p "${CFG[SMARTHOST_PORT]}" --arg u "$(cfg SMARTHOST_USER)" '
+      . as $pw | {"@type": "upsert", object: "MtaRoute", matchOn: ["name"], value: {relay: {"@type": "Relay", name: "smarthost", host: $h, port: $p, protocol: "smtp",
+        implicitTls: ($p == 465), auth: (if $u == "" then {"@type": "None"} else {"@type": "Basic", username: $u, secret: {"@type": "Value", secret: $pw}} end)}}}' | apply_plan
+  fi
+  cur=$(cli get MtaOutboundStrategy --json | jq -r .route.else)
+  if [ "$cur" != "$route" ] && { [ "$cur" = "'mx'" ] || [ "$cur" = "'smarthost'" ]; }; then
+    cli get MtaOutboundStrategy --json | jq -c --arg r "$route" '{route: (.route + {else: $r})}' | cli update MtaOutboundStrategy --stdin >/dev/null
+  fi
+  reload_settings
+}
+update_settings() { # on a configured server, only when our settings changed
+  settings_plan > "$TMP/plan"
+  if [ "$(sha256sum < "$TMP/plan")" != "$(cat "$STATE/settings" 2>/dev/null)" ]; then
+    apply_plan < "$TMP/plan" || return 1
+    cli create Action/UpdateApps --json '{}' >/dev/null 2>&1 || true
+    jq -nc --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{maintenanceType: "updateRules", status: {"@type": "Pending", due: $d}}' |
+      cli create Task/SpamFilterMaintenance --stdin >/dev/null 2>&1 || warn "the spam rules were not refreshed"
+    sha256sum < "$TMP/plan" > "$STATE/settings"
+  fi
+  apply_routes
+}
+
+sshd_settings() { [ -d /run/sshd ] || install -d -m 755 /run/sshd; sshd -T 2>/dev/null || true; }
+ssh_ports() { # every port SSH uses now or after a restart; Ubuntu lets systemd hold the socket
+  { sshd_settings | awk '$1 == "port" {print $2}'
+    systemctl show ssh.socket -P Listen 2>/dev/null | sed -n 's/^.*[:\] ]\([0-9][0-9]*\) (Stream)$/\1/p'
+    ss -Htanp 2>/dev/null | awk '/"sshd/ && $1 != "TIME-WAIT" {n = split($4, a, ":"); print a[n]}'
+    if [ -n "${SSH_CONNECTION:-}" ]; then echo "${SSH_CONNECTION##* }"; fi
+  } | grep -E '^[0-9]+$' | sort -un || true
+}
+setup_firewall() {
+  local p ports known out
+  [ "$(cfg FIREWALL yes)" = yes ] || { warn "firewall left alone (FIREWALL=no)"; return 0; }
+  step "Setting up the firewall"
+  ports=$(ssh_ports); ports=${ports:-22}
+  known=$(ufw show added 2>/dev/null) || true
+  for p in $ports; do
+    out=$(grep -E "[ ,]$p(/tcp)?([ ,]|\$)$([ "$p" = 22 ] && echo '|OpenSSH|[ ]ssh([ /]|$)')" <<<"$known" | grep -E '^ufw (allow|limit) ' | head -n 3) || true
+    if [ -n "$out" ]; then
+      ok "SSH port $p keeps your own rule: $(tr '\n' ';' <<<"$out")"
+    else
+      out=$(ufw allow "$p/tcp" comment mailctl 2>&1) || die "ufw: $out"
+      echo "$p" >> "$STATE/firewall-rules"
+    fi
+  done
+  for p in $MAIL_PORTS; do
+    if ! grep -qE "^ufw (allow|limit) $p(/tcp)?( |\$)" <<<"$known"; then
+      out=$(ufw allow "$p/tcp" comment mailctl 2>&1) || die "ufw: $out"
+      echo "$p" >> "$STATE/firewall-rules"
+    fi
+  done
+  if ! LC_ALL=C ufw status | grep -q '^Status: active'; then
+    out=$(ss -Hltn | awk '{print $4}' | grep -vE '^(127\.|\[::1\])' | sed 's/.*://' | sort -un | grep -vxE "$(tr -s ' ' '|' <<<"${MAIL_PORTS} $(tr '\n' ' ' <<<"$ports")" | sed 's/^|*//; s/|*$//')" | tr '\n' ' ') || true
+    if [ -n "${out// /}" ]; then warn "these ports were open and are now closed from outside: $out(ufw allow PORT reopens one)"; fi
+    out=$(ufw --force enable 2>&1) || die "ufw could not be enabled: $out"
+    : > "$STATE/firewall-enabled"
+  fi
+  ok "open from outside: SSH ($(echo $ports)), ${MAIL_PORTS// /, }"
+}
+
+show_credentials() {
+  local a u; [ -s "$STATE/pending" ] || return 0
+  a=$(sed -n 1p "$STATE/pending") u=$(sed -n 2p "$STATE/pending")
+  if [ -t 1 ]; then
+    printf '\n%sKeep these passwords. They are shown only now.%s\n  Administrator  admin@%s   %s\n  Mailbox        %s@%s   %s\n' \
+      "$B" "$N" "${CFG[DOMAIN]}" "$a" "${CFG[FIRST_USER]}" "${CFG[DOMAIN]}" "$u"
+    if [ -s "$RESTIC_PW" ] && [ -n "$(cfg RESTIC_REPOSITORY)" ]; then
+      printf '  Backup key     %s\n  Without this key the off-site backups cannot be opened. Store it outside this server.\n' "$(cat "$RESTIC_PW")"
+    fi
+  else
+    printf 'ADMIN_LOGIN=admin@%s\nADMIN_PASSWORD=%s\nUSER_LOGIN=%s@%s\nUSER_PASSWORD=%s\n' \
+      "${CFG[DOMAIN]}" "$a" "${CFG[FIRST_USER]}" "${CFG[DOMAIN]}" "$u" | write_file 600 "$CREDENTIALS"
+    say "Passwords were written to $CREDENTIALS. Store them safely and delete the file."
+  fi
+  rm -f "$STATE/pending"
+}
+cmd_install() {
+  need_root
+  if [ -e "$CONFIG" ]; then load_config "$CONFIG"; fi
+  local old_domain old_host
+  old_domain=$(cfg DOMAIN) old_host=$(cfg HOSTNAME_FQDN)
+  if [ -n "$CONFIG_ARG" ]; then load_config "$CONFIG_ARG"; fi
+  apply_option_settings; load_pins
+  if [ "$YES" = 0 ] && [ "$DRY_RUN" = 0 ] && ! is_tty; then usage_error "no terminal: pass --yes and the settings (--config FILE)"; fi
+  ask DOMAIN "Mail domain, for example example.com" ""
+  ask FIRST_USER "First mailbox, the part before @" ""
+  ask HOSTNAME_FQDN "Name of this mail server" "mail.${CFG[DOMAIN]}"
+  check_settings
+  if [ -e "$STATE/bootstrapped" ] && { [ "$old_domain" != "${CFG[DOMAIN]}" ] || [ "$old_host" != "${CFG[HOSTNAME_FQDN]}" ]; }; then
+    die "DOMAIN and HOSTNAME_FQDN cannot be changed after installation (add domains with: mailctl domain add)"
+  fi
+  local kept=''
+  if [ -e "$STATE/bootstrapped" ]; then
+    if [ -n "$(current_version)" ]; then
+      [ "$(current_version)" = "${PIN[STALWART_VERSION]}" ] || die "this server runs Stalwart $(current_version), this mailctl carries ${PIN[STALWART_VERSION]}; run: $0 upgrade"
+    else # mail kept by an earlier uninstall
+      kept=$(cat "$STATE/version" 2>/dev/null) || kept=0
+      ver_ge "${PIN[STALWART_VERSION]}" "$kept" || die "the mail kept here was written by Stalwart $kept, newer than ${PIN[STALWART_VERSION]}; get a newer mailctl"
+    fi
+  fi
+  preflight; detect_ips
+  if [ -z "$(cfg PUBLIC_IPV4)" ]; then
+    if [ "$YES" = 0 ] && is_tty; then ask PUBLIC_IPV4 "Public IPv4 address of this server" ""; else usage_error "the public address was not found; set PUBLIC_IPV4"; fi
+  fi
+  say ""
+  say "${B}Mail server ${CFG[HOSTNAME_FQDN]} for ${CFG[DOMAIN]}${N} on $(cfg PUBLIC_IPV4) $(cfg PUBLIC_IPV6)"
+  say "  1. install packages from Ubuntu and Stalwart ${PIN[STALWART_VERSION]} (checksums verified)"
+  say "  2. create admin@${CFG[DOMAIN]} and the mailbox ${CFG[FIRST_USER]}@${CFG[DOMAIN]}"
+  say "  3. $([ "${CFG[FIREWALL]}" = yes ] && echo "enable the firewall: only SSH and ${MAIL_PORTS// /, } stay open" || echo "leave the firewall alone")"
+  say "  4. request certificates from ${CFG[ACME_DIRECTORY]} once DNS is right (this accepts its terms of service)"
+  say "  5. schedule daily backups and health checks"
+  if [ "$DRY_RUN" = 1 ]; then say "Dry run: nothing was changed."; return 0; fi
+  confirm "Continue?"
+  lock; no_unfinished_upgrade; no_unfinished_restore
+  step "Installing packages"; install_packages
+  step "Downloading Stalwart ${PIN[STALWART_VERSION]}"; install_release; ok "all checksums match"
+  mkdir -p "$STATE"; install_self
+  if [ -n "$(cfg RESTIC_PASSWORD)" ]; then printf '%s\n' "${CFG[RESTIC_PASSWORD]}" | write_file 600 "$RESTIC_PW"
+  elif [ ! -s "$RESTIC_PW" ]; then random_password | write_file 600 "$RESTIC_PW"; fi
+  save_config; prepare_system
+  if [ -n "$kept" ] && [ "$kept" != "${PIN[STALWART_VERSION]}" ]; then
+    [ "$(free_mb "$BACKUPS")" -gt $(($(size_mb "$DATA") + 1000)) ] || die "not enough space in $BACKUPS to copy the kept mail before opening it with a newer version"
+    rm -rf "$BACKUPS/pre-upgrade"; mkdir -p "$BACKUPS/pre-upgrade/data"; cp -a "$DATA/." "$BACKUPS/pre-upgrade/data/"
+  fi
+  if [ -z "$(current_version)" ]; then switch_release "${PIN[STALWART_VERSION]}"; fi
+  setup_resolver
+  bootstrap
+  if [ -e "$ISOLATE" ] || ! systemctl is-active -q "$UNIT"; then
+    step "Starting the server"; start_public || die "the server did not start"
+  fi
+  systemctl enable -q "$UNIT"
+  update_settings
+  setup_firewall
+  systemctl enable -q --now mailctl-backup.timer mailctl-doctor.timer
+  publish_dns || true
+  step "Certificate"
+  if ! try_activate; then
+    systemctl enable -q --now mailctl-activate.timer
+    say "The server works now with a temporary certificate. A trusted one is requested automatically"
+    say "once these DNS records exist (checked every 10 minutes, or run: mailctl activate):"
+    say ""
+    dns_show
+  fi
+  show_credentials
+  CURRENT_STEP=''
+  say ""
+  ok "installation finished"
+  say "Next: set the PTR record of $(cfg PUBLIC_IPV4) to ${CFG[HOSTNAME_FQDN]} at your hosting provider,"
+  say "turn on two-factor sign-in for the administrator at https://${CFG[HOSTNAME_FQDN]}/account,"
+  if [ -z "$(cfg RESTIC_REPOSITORY)" ]; then say "set RESTIC_REPOSITORY in $CONFIG for off-site backups,"; fi
+  say "and check everything with: mailctl doctor"
+}
+
+# --------------------------------------------------------------- certificates
+certificate_names() { # DOMAIN -> names under it that lead to this server
+  local d=$1 n
+  if [ "$d" = "${CFG[DOMAIN]}" ]; then echo "${CFG[HOSTNAME_FQDN]}"; fi
+  for n in mta-sts autoconfig autodiscover ua-auto-config; do if resolves_here "$n.$d"; then echo "$n.$d"; fi; done
+}
+trusted_certificate() { # NAME: a certificate for it, valid against the system trust store, is served
+  local out
+  out=$(echo | timeout 15 openssl s_client -connect 127.0.0.1:443 -servername "$1" -verify_hostname "$1" -verify_return_error -CApath /etc/ssl/certs 2>/dev/null) || return 1
+  grep -q 'Verify return code: 0' <<<"$out"
+}
+acme_provider() {
+  local id
+  id=$(cli query AcmeProvider --json | jq -r 'select(.description == "mailctl").id' | head -n 1)
+  if [ -z "$id" ]; then
+    jq -nc --arg c "${CFG[ACME_EMAIL]}" --arg d "${CFG[ACME_DIRECTORY]}" '{description: "mailctl", contact: {($c): true}, directory: $d, challengeType: "TlsAlpn01"}' |
+      cli create AcmeProvider --stdin >/dev/null || return 1
+    id=$(cli query AcmeProvider --json | jq -r 'select(.description == "mailctl").id' | head -n 1)
+  fi
+  [ -n "$id" ] && echo "$id"
+}
+try_activate() {
+  local d names all='' id pid want have i t reason
+  if ! resolves_here "${CFG[HOSTNAME_FQDN]}"; then
+    warn "${CFG[HOSTNAME_FQDN]} does not point to $(cfg PUBLIC_IPV4) yet"; return 1
+  fi
+  apply_routes
+  pid=$(acme_provider) || { warn "the certificate authority could not be reached"; return 1; }
+  for d in $(domain_names); do
+    names=$(certificate_names "$d"); [ -n "$names" ] || continue
+    all+=" $names"; id=$(domain_id "$d")
+    want=$(jq -Rnc --arg p "$pid" '{"@type": "Automatic", acmeProviderId: $p, subjectAlternativeNames: ([inputs | {(.): true}] | add)}' <<<"$names")
+    have=$(cli get Domain "$id" --json | jq -c .certificateManagement)
+    if [ "$(jq -S . <<<"$want")" != "$(jq -S . <<<"$have")" ]; then
+      jq -nc --argjson w "$want" '{certificateManagement: $w}' | cli update Domain "$id" --stdin >/dev/null || return 1
+    elif ! all_trusted "$names"; then
+      # the earlier order failed: ask again
+      for t in $(cli query Task --json | jq -r 'select(."@type" == "AcmeRenewal").id'); do cli delete Task --ids "$t" >/dev/null 2>&1 || true; done
+      jq -nc --arg d "$id" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{domainId: $d, status: {"@type": "Pending", due: $t}}' |
+        cli create Task/AcmeRenewal --stdin >/dev/null || return 1
+    fi
+  done
+  for ((i = 0; i < 90; i++)); do
+    if all_trusted "$all"; then
+      ok "trusted certificate for$(tr '\n' ' ' <<<" $all" | tr -s ' ' | sed 's/ $//; s/ /, /g; s/^,//')"
+      : > "$STATE/activated"; systemctl disable -q --now mailctl-activate.timer 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+  t=$(cli query Task --json | jq -r 'select(."@type" == "AcmeRenewal").id' | head -n 1)
+  if [ -n "$t" ]; then reason=$(cli get Task "$t" --json | jq -r '.status.failureReason // empty'); fi
+  warn "no certificate yet${reason:+: $reason}"
+  date +%s > "$STATE/activate-failed"
+  return 1
+}
+all_trusted() { local n; for n in $1; do trusted_certificate "$n" || return 1; done; }
+cmd_activate() {
+  need_root; load_installed_config
+  if [ -n "${FLAG[auto]:-}" ] && [ -s "$STATE/activate-failed" ] && [ $(($(date +%s) - $(cat "$STATE/activate-failed"))) -lt 3600 ]; then
+    say "the last attempt failed less than an hour ago; waiting"; return 0
+  fi
+  lock; step "Requesting the certificate"
+  try_activate || { CURRENT_STEP=''; return 1; }
+}
+
+# --------------------------------------------------------- domains, users, DNS
+cmd_dns() {
+  need_root; load_installed_config
+  case ${ARGS[0]:-} in
+    show) dns_show "${ARGS[1]:-}" ;;
+    check) dns_check ;;
+    dmarc)
+      [[ ${ARGS[1]:-} =~ ^(none|quarantine|reject)$ ]] || usage_error "usage: mailctl dns dmarc none|quarantine|reject"
+      echo "${ARGS[1]}" > "$STATE/dmarc"; say "Now publish:"
+      local d; for d in $(domain_names); do zone "$d" | grep '^_dmarc\.'; done ;;
+    mta-sts)
+      [[ ${ARGS[1]:-} =~ ^(testing|enforce)$ ]] || usage_error "usage: mailctl dns mta-sts testing|enforce"
+      if [ "${ARGS[1]}" = enforce ]; then trusted_certificate "${CFG[HOSTNAME_FQDN]}" || die "enforce needs a trusted certificate first: mailctl activate"; fi
+      jq -nc --arg m "${ARGS[1]}" '{mode: $m}' | cli update MtaSts --stdin >/dev/null; reload_settings; say "Now publish:"
+      local d; for d in $(domain_names); do zone "$d" | grep '^_mta-sts\.'; done ;;
+    *) usage_error "usage: mailctl dns show|check|dmarc|mta-sts" ;;
+  esac
+}
+split_address() { # ADDR -> LOCAL_PART ADDR_DOMAIN
+  ADDRESS=$(tr 'A-Z' 'a-z' <<<"$1")
+  LOCAL_PART=${ADDRESS%@*} ADDR_DOMAIN=${ADDRESS##*@}
+  [[ $ADDRESS == *@* ]] && valid_local "$LOCAL_PART" && valid_domain "$ADDR_DOMAIN" || usage_error "not a mail address: $1"
+}
+read_password() { # sets NEW_PASSWORD, and GENERATED when we made it
+  GENERATED=''
+  if [ -n "${FLAG[password-stdin]:-}" ]; then IFS= read -r NEW_PASSWORD || [ -n "$NEW_PASSWORD" ] || usage_error "no password on standard input"
+  else NEW_PASSWORD=$(random_password); GENERATED=1; fi
+}
+cli_error() { grep -vE '^\s*$' <<<"$1" | head -n 5 >&2; }
+cmd_user() {
+  need_root; load_installed_config
+  local id out did n
+  case ${ARGS[0]:-} in
+    list) cli query Account --fields emailAddress --json | jq -r '.emailAddress' | sort; return ;;
+    add|passwd|del|alias) [ -n "${ARGS[1]:-}" ] || usage_error "usage: mailctl user ${ARGS[0]} ADDRESS" ;;
+    *) usage_error "usage: mailctl user add|list|passwd|del|alias" ;;
+  esac
+  lock; split_address "${ARGS[1]}"; id=$(account_id "$ADDRESS")
+  if [ "${ARGS[0]}" != add ] && [ -z "$id" ]; then die "no such mailbox: $ADDRESS"; fi
+  case ${ARGS[0]} in
+    add)
+      [ -z "$id" ] || die "$ADDRESS already exists"
+      did=$(domain_id "$ADDR_DOMAIN"); [ -n "$did" ] || die "domain $ADDR_DOMAIN is not on this server (mailctl domain add $ADDR_DOMAIN)"
+      read_password
+      out=$(printf '%s' "$NEW_PASSWORD" | jq -Rsc --arg n "$LOCAL_PART" --arg d "$did" '{name: $n, domainId: $d, credentials: {"0": {"@type": "Password", secret: .}}}' |
+        cli create Account/User --stdin 2>&1) || { cli_error "$out"; die "the mailbox was not created"; }
+      ok "mailbox $ADDRESS created"; if [ -n "$GENERATED" ]; then echo "$NEW_PASSWORD"; fi ;;
+    passwd)
+      read_password
+      n=$(cli get Account "$id" --json | jq -r '.credentials | to_entries[] | select(.value."@type" == "Password").key' | head -n 1)
+      out=$(printf '%s' "$NEW_PASSWORD" | jq -Rsc --arg k "${n:-0}" --arg has "$n" 'if $has == "" then {("credentials/" + $k): {"@type": "Password", secret: .}} else {("credentials/" + $k + "/secret"): .} end' |
+        cli update Account "$id" --stdin 2>&1) || { cli_error "$out"; die "the password was not changed"; }
+      ok "password of $ADDRESS changed"; if [ -n "$GENERATED" ]; then echo "$NEW_PASSWORD"; fi ;;
+    del)
+      [ "$ADDRESS" != "admin@${CFG[DOMAIN]}" ] || die "mailctl works through admin@${CFG[DOMAIN]}; it cannot be deleted"
+      confirm "Delete $ADDRESS and all of its mail for good?"
+      out=$(cli delete Account --ids "$id" 2>&1) || { cli_error "$out"; die "the mailbox was not deleted"; }
+      ok "mailbox $ADDRESS deleted" ;;
+    alias)
+      [ -n "${ARGS[2]:-}" ] || usage_error "usage: mailctl user alias ADDRESS ALIAS"
+      split_address "${ARGS[2]}"; did=$(domain_id "$ADDR_DOMAIN"); [ -n "$did" ] || die "domain $ADDR_DOMAIN is not on this server"
+      add_aliases "$id" "$did" "$LOCAL_PART" || die "the alias was not added"
+      ok "$ADDRESS now delivers to ${ARGS[1]}" ;;
+  esac
+}
+add_aliases() { # ACCOUNT_ID DOMAIN_ID NAME...
+  local id=$1 did=$2 out; shift 2
+  out=$(cli get Account "$id" --json | jq -c --arg d "$did" '
+    [.aliases[]?] as $have | ($ARGS.positional | map({name: ., domainId: $d})) as $new
+    | {aliases: ([$have[], ($new[] | . as $n | select(any($have[]; .name == $n.name and .domainId == $n.domainId) | not))] | to_entries | map({(.key | tostring): .value}) | add)}' --args "$@" |
+    cli update Account "$id" --stdin 2>&1) || { cli_error "$out"; return 1; }
+}
+cmd_domain() {
+  need_root; load_installed_config
+  local d did out first
+  case ${ARGS[0]:-} in
+    list) domain_names ;;
+    add)
+      d=$(tr 'A-Z' 'a-z' <<<"${ARGS[1]:-}"); valid_domain "$d" || usage_error "usage: mailctl domain add NAME"
+      lock; [ -z "$(domain_id "$d")" ] || die "$d is already on this server"
+      out=$(jq -nc --arg d "$d" '{name: $d, dkimManagement: {"@type": "Automatic", algorithms: {Dkim1RsaSha256: true, Dkim1Ed25519Sha256: true}, rsaKeySize: "rsa2048"}}' |
+        cli create Domain --stdin 2>&1) || { cli_error "$out"; die "the domain was not added"; }
+      did=$(domain_id "$d") first=$(account_id "${CFG[FIRST_USER]}@${CFG[DOMAIN]}")
+      if [ -n "$first" ]; then add_aliases "$first" "$did" postmaster abuse || warn "postmaster@$d has no mailbox yet"; fi
+      wait_dkim "$did"; ok "domain $d added; publish these records, then run: mailctl activate"; dns_show "$d" ;;
+    *) usage_error "usage: mailctl domain add|list" ;;
+  esac
+}
+wait_dkim() { local i; for ((i = 0; i < 40; i++)); do [ "$(cli query DkimSignature --json | jq -r --arg d "$1" 'select(.domainId == $d).id' | wc -l)" -ge 2 ] && return 0; sleep 0.5; done; warn "the DKIM keys are not ready yet"; }
+cmd_dkim() { # manual two-step rotation: publish the new key first, sign with it later
+  need_root; load_installed_config
+  local d=${ARGS[1]:-${CFG[DOMAIN]}} did stamp id sel; lock
+  did=$(domain_id "$d"); [ -n "$did" ] || die "domain $d is not on this server"
+  tmpdir
+  case ${ARGS[0]:-} in
+    rotate)
+      [ -z "$(cli query DkimSignature --json | jq -r --arg d "$did" 'select(.domainId == $d and .stage == "pending").id')" ] || die "a rotation is already prepared; finish it with: mailctl dkim activate $d"
+      stamp=$(date -u +%Y%m%d%H%M%S)
+      openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/rsa.pem" 2>/dev/null
+      openssl genpkey -algorithm ED25519 -out "$TMP/ed25519.pem" 2>/dev/null
+      jq -nc --arg d "$did" --arg s "$stamp" --rawfile r "$TMP/rsa.pem" --rawfile e "$TMP/ed25519.pem" '
+        def sig($t; $n; $k): {"@type": $t, domainId: $d, selector: "v1-\($n)-\($s)", stage: "pending", privateKey: {"@type": "Text", secret: $k}};
+        {"@type": "create", object: "DkimSignature", value: {rsa: sig("Dkim1RsaSha256"; "rsa"; $r), ed: sig("Dkim1Ed25519Sha256"; "ed25519"; $e)}}' | apply_plan || die "the new keys were refused"
+      say "Publish these records, wait for them to spread, then run: mailctl dkim activate $d"
+      zone "$d" | grep -F "$stamp._domainkey." || die "the new keys are not in the zone" ;;
+    activate)
+      cli query DkimSignature --json | jq -c --arg d "$did" 'select(.domainId == $d)' > "$TMP/keys"
+      [ -n "$(jq -r 'select(.stage == "pending").id' "$TMP/keys")" ] || die "no new key is waiting; start with: mailctl dkim rotate $d"
+      while IFS= read -r sel; do
+        [ "$(compare_record "$sel._domainkey.$d." TXT "$(zone "$d" | sed -n "s/^$sel\._domainkey\.$d\. IN TXT //p")")" = ok ] || die "the record $sel._domainkey.$d is not published yet"
+      done < <(jq -r 'select(.stage == "pending").selector' "$TMP/keys")
+      for id in $(jq -r 'select(.stage == "pending").id' "$TMP/keys"); do cli update DkimSignature "$id" --json '{"stage":"active"}' >/dev/null; done
+      for id in $(jq -r 'select(.stage == "active").id' "$TMP/keys"); do cli update DkimSignature "$id" --json '{"stage":"retiring"}' >/dev/null; done
+      reload_settings; ok "mail from $d is now signed with the new keys"
+      say "Remove the old records in a week: $(jq -r 'select(.stage == "active").selector' "$TMP/keys" | tr '\n' ' ')" ;;
+    *) usage_error "usage: mailctl dkim rotate|activate [DOMAIN]" ;;
+  esac
+}
+cmd_unban() {
+  need_root; load_installed_config; local id found=''
+  [ -n "${ARGS[0]:-}" ] || usage_error "usage: mailctl unban IP"
+  for id in $(cli query BlockedIp --json | jq -r --arg a "${ARGS[0]}" 'select((.address | sub("/(32|128)$"; "")) == $a).id'); do cli delete BlockedIp --ids "$id" >/dev/null; found=1; done
+  [ -n "$found" ] || die "${ARGS[0]} is not blocked"
+  cli create Action/ReloadBlockedIps --json '{}' >/dev/null; ok "${ARGS[0]} unblocked"
+}
+
+# -------------------------------------------------------------------- backups
+restic_run() { ( local k; for k in "${!CFG[@]}"; do [[ $k =~ ^(AWS|B2|RESTIC)_ ]] && export "$k=${CFG[$k]}"; done
+  unset RESTIC_PASSWORD; export RESTIC_PASSWORD_FILE=$RESTIC_PW HOME=/root XDG_CACHE_HOME=/var/cache; exec restic -q "$@" ); }
+free_mb() { df -Pm "$1" | awk 'NR==2 {print $4}'; }
+size_mb() { du -sm "$1" 2>/dev/null | awk '{print $1}'; }
+local_bundles() { find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name 'backup-*' -printf '%f\n' | sort; }
+make_backup() { # sets BUNDLE
+  local name out id i stamp work
+  [ "$(free_mb "$BACKUPS")" -gt $(($(size_mb "$DATA") + 500)) ] || die "not enough free space in $BACKUPS for a backup"
+  find "$SPOOL" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  out=$(jq -nc --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{maintenanceType: "backup", status: {"@type": "Pending", due: $d}}' | cli create Task/StoreMaintenance --stdin 2>&1) ||
+    { cli_error "$out"; die "the backup could not be started"; }
+  id=$(sed -n 's/^Created Task \([a-z0-9]*\).*/\1/p' <<<"$out")
+  [ -n "$id" ] || die "the backup task could not be followed: $out"
+  for ((i = 0; i < 14400; i++)); do
+    sleep 0.5
+    out=$(cli get Task "$id" --json 2>/dev/null | jq -r '.status | "\(."@type") \(.failureReason // "")"' 2>/dev/null) || out=''
+    if [[ $out == Failed* ]]; then die "the backup failed: ${out#Failed }"; fi
+    name=$(find "$SPOOL" -mindepth 2 -maxdepth 2 -name manifest.json -printf '%h\n' | head -n 1)
+    if [ -n "$name" ] && [ -z "$out" ]; then break; fi
+  done
+  [ -n "${name:-}" ] || die "the backup did not finish"
+  [ "$(find "$SPOOL" -mindepth 1 -maxdepth 1 -type d | wc -l)" = 1 ] || die "the server ran a backup of its own at the same time; try again"
+  stamp=$(date -u +%Y%m%dT%H%M%SZ) work=$BACKUPS/.partial
+  rm -rf "$work"; mkdir -p "$work/db" "$work/etc"
+  mv "$name" "$work/db/"; cp -a "$ETC" "$work/etc/mailctl"; cp -a /etc/stalwart "$work/etc/stalwart"; chown -R root:root "$work"
+  jq -n --arg v "$(current_version)" --arg m "$MAILCTL_VERSION" --arg h "${CFG[HOSTNAME_FQDN]}" --arg t "$stamp" --arg b "${name##*/}" \
+    '{created: $t, stalwart: $v, mailctl: $m, hostname: $h, db: $b}' > "$work/meta.json"
+  mv "$work" "$BACKUPS/backup-$stamp"; BUNDLE=$BACKUPS/backup-$stamp
+}
+cmd_backup() {
+  need_root; load_installed_config
+  if [ "${ARGS[0]:-}" = list ]; then
+    echo "local:"; local_bundles | sed 's/^/  /'
+    if [ -n "$(cfg RESTIC_REPOSITORY)" ]; then echo "off-site:"; restic_run snapshots --compact --tag mailctl | sed 's/^/  /'; fi
+    return
+  fi
+  [ -z "${ARGS[0]:-}" ] || usage_error "usage: mailctl backup [list]"
+  lock; no_unfinished_upgrade; no_unfinished_restore
+  EXPORT_ADMIN=mailctl-export@${CFG[DOMAIN]}; drop_export_admin || true # left by a killed export
+  step "Backing up"; make_backup; ok "local copy ${BUNDLE##*/}"
+  local_bundles | head -n -"$LOCAL_KEEP" | while IFS= read -r b; do rm -rf -- "${BACKUPS:?}/$b"; done
+  if [ -n "$(cfg RESTIC_REPOSITORY)" ]; then
+    if ! restic_run cat config >/dev/null 2>&1; then restic_run init >/dev/null || die "the off-site repository cannot be reached or created"; fi
+    (cd "$BUNDLE" && restic_run backup --tag mailctl --host "${CFG[HOSTNAME_FQDN]}" .) || die "the off-site copy failed"
+    restic_run forget --tag mailctl --host "${CFG[HOSTNAME_FQDN]}" --group-by host --keep-daily 7 --keep-weekly 5 --keep-monthly 12 --prune >/dev/null || warn "old off-site copies were not cleaned up"
+    date +%s > "$STATE/offsite"; ok "off-site copy written"
+  elif [ -z "${FLAG[scheduled]:-}" ]; then warn "no off-site copy: set RESTIC_REPOSITORY in $CONFIG"; fi
+  date +%s > "$STATE/backup"; CURRENT_STEP=''
+}
+
+# pre-restore/.active: a restore is under way; .moved: the old data is completely in pre-restore
+restore_guard() { # EXIT_CODE; puts the old data back when a restore does not get through
+  local aside=$BACKUPS/pre-restore
+  if [ "$1" -eq 0 ] || [ ! -e "$aside/.active" ]; then return 0; fi
+  say "Putting the previous data back"
+  systemctl stop "$UNIT" 2>/dev/null || true
+  local f failed=''
+  if [ -e "$aside/.moved" ]; then find "$DATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || { bad "$DATA could not be emptied; the previous data is safe in $aside/data"; return 1; }; fi
+  while IFS= read -r f; do
+    # still in its old place: it was being copied away when the restore stopped, and the old one is complete
+    if [ -e "$DATA/${f##*/}" ]; then [ ! -e "$aside/.moved" ] || failed=1; continue; fi
+    mv "$f" "$DATA/" || { rm -rf "${DATA:?}/${f##*/}"; failed=1; }
+  done < <(find "$aside/data" -mindepth 1 -maxdepth 1)
+  if [ -n "$failed" ]; then
+    rm -f "$aside/.moved" # what is back in place now stays there next time
+    bad "the previous data could not be put back completely; it is safe in $aside/data and $DATA. Free some disk space, then run: mailctl restore"
+    return 1
+  fi
+  if [ -e "$aside/api-token" ]; then cp -a "$aside/api-token" "$TOKEN_FILE" || return 1; fi
+  rm -rf "$aside"
+  if [ -e "$DATA/CURRENT" ]; then start_public || { bad "the server did not start again; see: journalctl -u stalwart"; return 1; }; fi
+}
+cmd_restore() {
+  need_root; load_pins
+  local bundle=${ARGS[0]:-latest} db meta_v id
+  if [ -n "${FLAG[from-restic]:-}" ]; then
+    [ -n "$CONFIG_ARG" ] || usage_error "restore --from-restic needs --config FILE"
+    declare -A given=(); load_config "$CONFIG_ARG"; apply_option_settings
+    for id in "${!CFG[@]}"; do given[$id]=${CFG[$id]}; done
+    [ -n "$(cfg RESTIC_REPOSITORY)" ] || usage_error "RESTIC_REPOSITORY is missing in $CONFIG_ARG"
+    [ -n "$(cfg RESTIC_PASSWORD)" ] || [ -s "$RESTIC_PW" ] || usage_error "RESTIC_PASSWORD is missing in $CONFIG_ARG"
+    if [ -e "$STATE/bootstrapped" ]; then confirm "Replace the mail server on this machine with the off-site copy?"; fi
+    lock; tmpdir; preflight
+    step "Installing packages"; install_packages
+    step "Fetching the off-site copy"
+    mkdir -p "$ETC" "$BACKUPS"; chmod 700 "$ETC"; chmod 711 "$BACKUPS"
+    if [ -n "$(cfg RESTIC_PASSWORD)" ]; then printf '%s\n' "${CFG[RESTIC_PASSWORD]}" | write_file 600 "$RESTIC_PW"; fi
+    rm -rf "$BACKUPS/.partial"; mkdir -p "$BACKUPS/.partial"
+    local hosts from=()
+    if [ -z "${FLAG[snapshot]:-}" ]; then
+      hosts=$(restic_run snapshots --json --tag mailctl | jq -r '.[].hostname' | sort -u) || die "the off-site copy could not be read"
+      if [ -n "$(cfg HOSTNAME_FQDN)" ]; then from=(--host "${CFG[HOSTNAME_FQDN]}")
+      elif [ "$(grep -c . <<<"$hosts")" -gt 1 ]; then die "the repository holds copies of several servers; set HOSTNAME_FQDN to one of: $(tr '\n' ' ' <<<"$hosts")"; fi
+    fi
+    restic_run restore "${FLAG[snapshot]:-latest}" --tag mailctl "${from[@]}" --target "$BACKUPS/.partial" || die "the off-site copy could not be read"
+    [ -s "$BACKUPS/.partial/meta.json" ] || die "this is not a mailctl backup"
+    bundle=$(jq -r .created "$BACKUPS/.partial/meta.json")
+    [[ $bundle =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "this is not a mailctl backup"
+    bundle=backup-$bundle
+    rm -rf "${BACKUPS:?}/$bundle"; mv "$BACKUPS/.partial" "$BACKUPS/$bundle"
+  else
+    load_installed_config; if [ "$bundle" = latest ]; then bundle=$(local_bundles | tail -n 1); fi
+    [ -n "$bundle" ] || die "there is no local backup; use: mailctl restore --from-restic --config $CONFIG"
+  fi
+  lock; tmpdir; no_unfinished_upgrade
+  if [ -e "$BACKUPS/pre-restore/.active" ]; then step "An earlier restore was interrupted"; restore_guard 1 || die "stopped"; fi
+  bundle=$(basename "$bundle"); db=$(jq -r .db "$BACKUPS/$bundle/meta.json" 2>/dev/null) || die "no such backup: $bundle"
+  [ -s "$BACKUPS/$bundle/db/$db/manifest.json" ] || die "backup $bundle is incomplete"
+  meta_v=$(jq -r .stalwart "$BACKUPS/$bundle/meta.json")
+  if [ -z "${FLAG[from-restic]:-}" ]; then
+    confirm "Replace all current mail with the copy $bundle? Mail received since then stays in $BACKUPS/pre-restore."
+    lock; [ "$(current_version)" = "$meta_v" ] || ver_ge "$(current_version)" "$meta_v" || die "the copy was made by Stalwart $meta_v, newer than this server"
+  else
+    ver_ge "${PIN[STALWART_VERSION]}" "$meta_v" || die "the copy was made by Stalwart $meta_v; use a newer mailctl"
+    systemctl stop mailctl-activate.timer mailctl-backup.timer mailctl-doctor.timer 2>/dev/null || true
+    local unbound_ours=''; if [ -e "$STATE/unbound-ours" ]; then unbound_ours=1; fi
+    rm -rf "$STATE"; mkdir -p "$STATE"
+    cp -a "$BACKUPS/$bundle/etc/mailctl/state/." "$STATE/"; cp -a "$BACKUPS/$bundle/etc/mailctl/config" "$CONFIG"
+    # these describe the old machine
+    rm -f "$STATE"/firewall-* "$STATE/activated" "$STATE/bootstrapped" "$STATE/unbound-ours" "$STATE/upgrade"
+    if [ -n "$unbound_ours" ]; then : > "$STATE/unbound-ours"; fi
+    CFG=(); load_config "$CONFIG"; unset 'CFG[PUBLIC_IPV4]' 'CFG[PUBLIC_IPV6]'
+    for id in "${!given[@]}"; do CFG[$id]=${given[$id]}; done
+    check_settings; detect_ips; save_config
+    step "Downloading Stalwart ${PIN[STALWART_VERSION]}"; install_release; install_self
+    systemctl stop "$UNIT" 2>/dev/null || true; prepare_system; switch_release "${PIN[STALWART_VERSION]}"; setup_resolver
+  fi
+  step "Restoring $bundle"
+  systemctl stop "$UNIT" 2>/dev/null || true
+  rm -rf "$BACKUPS/pre-restore"; mkdir -p "$BACKUPS/pre-restore/data"
+  if [ -s "$TOKEN_FILE" ]; then cp -a "$TOKEN_FILE" "$BACKUPS/pre-restore/api-token"; fi
+  : > "$BACKUPS/pre-restore/.active"; ON_EXIT=restore_guard
+  find "$DATA" -mindepth 1 -maxdepth 1 -exec mv -t "$BACKUPS/pre-restore/data" {} +
+  sync; : > "$BACKUPS/pre-restore/.moved"
+  unshare -n "$OPT/current/stalwart" --config=/etc/stalwart/config.json --restore-backup "$BACKUPS/$bundle/db" --backup-name "$db" >&2 || die "the copy could not be restored"
+  chown -R stalwart:stalwart "$DATA"
+  cp -a "$BACKUPS/$bundle/etc/mailctl/api-token" "$TOKEN_FILE"
+  step "Checking the restored server (no network access yet)"
+  start_isolated || die "the restored server did not start"
+  health_check || die "the restored server failed its health check"
+  : > "$STATE/bootstrapped"; update_settings || die "the settings were refused"
+  start_public || die "the server did not start"
+  rm -f "$BACKUPS/pre-restore/.active"; ON_EXIT=''
+  if [ -n "${FLAG[from-restic]:-}" ]; then
+    setup_firewall; systemctl enable -q --now mailctl-backup.timer mailctl-doctor.timer mailctl-activate.timer
+    rm -rf "$BACKUPS/pre-restore"
+    say "This machine is $(cfg PUBLIC_IPV4) $(cfg PUBLIC_IPV6). Point the A/AAAA records of ${CFG[HOSTNAME_FQDN]} and the PTR record here."
+  fi
+  CURRENT_STEP=''; ok "restored from $bundle"
+}
+
+# -------------------------------------------------------------------- upgrade
+# While `upgrade` is in progress $STATE/upgrade holds "OLD NEW"; the server is
+# cut off from the network, so no mail can arrive that a rollback would lose.
+rollback_upgrade() {
+  local old='' new='' phase='' copy=$BACKUPS/pre-upgrade
+  read -r old new phase < "$STATE/upgrade" || true
+  if [ -z "$new" ] || [ ! -x "$OPT/releases/$old/stalwart" ]; then bad "$STATE/upgrade is damaged; nothing was changed. The data from before the upgrade: $copy. If mail works, delete that file and go on"; return 1; fi
+  if [ "$phase" = open ]; then # it was already public: going back would lose mail
+    say "Finishing the upgrade to $new"
+    start_public || { bad "Stalwart $new did not start; see: journalctl -u stalwart. The data from before the upgrade: $copy"; return 1; }
+    rm -f "$STATE/upgrade"; return 0
+  fi
+  say "Going back from $new to $old"
+  systemctl stop "$UNIT" 2>/dev/null || true
+  if [ -e "$copy/.complete" ]; then
+    { find "$DATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a "$copy/data/." "$DATA/" && cp -a "$copy/settings" "$STATE/settings"; } ||
+      { bad "the old data could not be copied back; it is safe in $copy. Free some disk space, then run: mailctl upgrade"; return 1; }
+  fi
+  switch_release "$old" || return 1
+  start_public || { bad "Stalwart $old did not start; see: journalctl -u stalwart"; return 1; }
+  rm -f "$STATE/upgrade"
+  ok "Stalwart $old is running again with all mail"
+}
+upgrade_guard() { if [ "$1" -ne 0 ] && [ -e "$STATE/upgrade" ]; then rollback_upgrade; fi; }
+cmd_upgrade() {
+  need_root; load_installed_config; load_pins
+  local old new=${PIN[STALWART_VERSION]} need copy=$BACKUPS/pre-upgrade
+  lock; no_unfinished_restore
+  if [ -e "$STATE/upgrade" ]; then step "An earlier upgrade was interrupted"; rollback_upgrade || die "rollback failed"; fi
+  old=$(current_version)
+  if [ "$old" = "$new" ]; then
+    if [ "$(readlink -f "${BASH_SOURCE[0]}")" != "$SELF" ]; then lock; tmpdir; install_release; install_self; prepare_system; update_settings; fi
+    if [ -e "$ISOLATE" ]; then start_public || die "the server did not start"; fi
+    ok "Stalwart $new is already installed"; return 0
+  fi
+  ver_ge "$new" "$old" || die "this mailctl carries Stalwart $new, older than the installed $old"
+  confirm "Upgrade Stalwart $old to $new? Mail stops for a few minutes; senders will retry."
+  lock
+  need=$(($(size_mb "$DATA") + 1000)); [ "$(free_mb "$BACKUPS")" -gt "$need" ] || die "the safety copy needs $need MB free in $BACKUPS"
+  step "Downloading Stalwart $new"; install_release; ok "all checksums match"
+  step "Stopping the server and copying its data"
+  rm -rf "$copy"; mkdir -p "$copy/data"
+  echo "$old $new" | write_file 600 "$STATE/upgrade"; ON_EXIT=upgrade_guard
+  systemctl stop "$UNIT"
+  cp -a "$DATA/." "$copy/data/"; cp -a "$STATE/settings" "$copy/settings"; sync; : > "$copy/.complete"
+  step "Starting Stalwart $new (no network access yet)"
+  switch_release "$new"; service_unit | write_file 644 "$UNIT_DIR/$UNIT"
+  start_isolated STALWART_UPDATE_ROLE_PERMISSIONS=true || die "Stalwart $new did not start"
+  health_check || die "Stalwart $new failed its health check"
+  tmpdir; update_settings || die "Stalwart $new refused the settings"
+  health_check || die "Stalwart $new failed its health check"
+  step "Opening the server again"
+  install_self; prepare_system
+  echo "$old $new open" | write_file 600 "$STATE/upgrade"
+  if ! start_public; then
+    # never answered in public: no new mail, so going back is safe
+    if ! systemctl is-active -q "$UNIT"; then echo "$old $new" | write_file 600 "$STATE/upgrade"; fi
+    die "Stalwart $new passed its checks but did not start in public"
+  fi
+  rm -f "$STATE/upgrade"; ON_EXIT=''
+  find "$OPT/releases" -mindepth 1 -maxdepth 1 -type d ! -name "$new" ! -name "$old" -exec rm -rf {} +
+  CURRENT_STEP=''; ok "Stalwart $new is running; the copy from before the upgrade is in $copy"
+}
+
+# --------------------------------------------------------------------- doctor
+DOCTOR_WARN=0 DOCTOR_FAIL=0
+d_ok() { ok "$*"; REPORT+="ok    $*"$'\n'; }
+d_warn() { warn "$*"; REPORT+="warn  $*"$'\n'; DOCTOR_WARN=1; }
+d_fail() { bad "$*"; REPORT+="FAIL  $*"$'\n'; DOCTOR_FAIL=1; }
+advisories() { # prints advisories that affect the installed version; fails when GitHub cannot be asked
+  curl -fsS --max-time 20 -H 'Accept: application/vnd.github+json' -A mailctl \
+    'https://api.github.com/repos/stalwartlabs/stalwart/security-advisories?per_page=100' |
+  python3 -I -c '
+import json, re, sys
+def key(v): return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+mine = key(sys.argv[1])
+def hit(rng):
+    parts = [p.strip() for p in rng.split(",") if p.strip()]
+    if not parts: return False
+    for p in parts:
+        op, ver = re.match(r"(<=|>=|<|>|=)?\s*v?(.+)", p).groups()
+        v = key(ver)
+        n = max(len(v), len(mine)); a = mine + (0,) * (n - len(mine)); b = v + (0,) * (n - len(v))
+        if not {"<=": a <= b, ">=": a >= b, "<": a < b, ">": a > b}.get(op, a == b): return False
+    return True
+for a in json.load(sys.stdin):
+    if any(hit(v.get("vulnerable_version_range") or "") for v in a.get("vulnerabilities") or []):
+        print(a["severity"], a["ghsa_id"], re.sub(r"[^ -~]", "?", a["summary"]))
+' "$1"
+}
+newer_release() { # INSTALLED -> "VERSION DATE" when the developers' current release is newer
+  local out
+  out=$(curl -fsS --max-time 20 -A mailctl https://api.github.com/repos/stalwartlabs/stalwart/releases/latest 2>/dev/null |
+    jq -r 'select(.body // "" | test("has been withdrawn"; "i") | not) | "\(.tag_name) \(.published_at[:10])"' 2>/dev/null) || return 0
+  [[ $out =~ ^v([0-9]+(\.[0-9]+)+)\ ([0-9]{4}-[0-9]{2}-[0-9]{2})$ ]] || return 0
+  if [ "${BASH_REMATCH[1]}" != "$1" ] && [ "$(printf '%s\n' "$1" "${BASH_REMATCH[1]}" | sort -V | tail -n 1)" = "${BASH_REMATCH[1]}" ]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+  fi
+}
+cmd_doctor() {
+  need_root; load_installed_config
+  local v out n age end p up='' REPORT='' NEWER=''
+  set +e # every check runs, whatever the others say
+  if [ -e "$STATE/upgrade" ]; then d_fail "an upgrade was interrupted; run: mailctl upgrade"; fi
+  if [ -e "$BACKUPS/pre-restore/.active" ]; then d_fail "a restore was interrupted; run: mailctl restore"; fi
+  if systemctl is-active -q "$UNIT" && [ ! -e "$ISOLATE" ] && health_check 2>/dev/null; then up=1; d_ok "mail server is running and answers"
+  else d_fail "the mail server does not answer (journalctl -u stalwart)"; fi
+  if systemctl show "$UNIT" -p Environment -p EnvironmentFiles | grep -q RECOVERY; then d_fail "a recovery administrator is configured"; fi
+  if [ "$(systemctl show -P NRestarts "$UNIT")" -gt 3 ]; then d_warn "the server has restarted $(systemctl show -P NRestarts "$UNIT") times by itself"; fi
+
+  end=$(echo | timeout 15 openssl s_client -connect 127.0.0.1:443 -servername "${CFG[HOSTNAME_FQDN]}" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || end=''
+  if trusted_certificate "${CFG[HOSTNAME_FQDN]}"; then
+    n=$((($(date -d "$end" +%s) - $(date +%s)) / 86400))
+    if [ "$n" -lt 7 ]; then d_fail "the certificate expires in $n days and was not renewed"
+    elif [ "$n" -lt 14 ]; then d_warn "the certificate expires in $n days"; else d_ok "certificate valid for $n days"; fi
+  elif [ -e "$STATE/activated" ]; then d_fail "the certificate is not trusted"
+  else d_warn "no trusted certificate yet; fix DNS, then run: mailctl activate"; fi
+
+  if [ -z "$up" ]; then d_warn "DNS records, queue and tasks were not checked: they need the running server"
+  elif out=$(dns_check 2>/dev/null); then d_ok "required DNS records are right"
+  else d_fail "DNS: $(grep -vE '^ok|optional' <<<"$out" | tr -s ' ' | tr '\n' ';')"; fi
+  if [ -n "$up" ] && n=$(grep -c optional <<<"$out"); then d_warn "$n optional DNS records are missing or differ (mailctl dns check)"; fi
+  if reverse_ok "$(cfg PUBLIC_IPV4)"; then d_ok "reverse DNS of $(cfg PUBLIC_IPV4)"; else d_fail "reverse DNS of $(cfg PUBLIC_IPV4) is not ${CFG[HOSTNAME_FQDN]}; set it at the hosting provider"; fi
+  if [ -z "$(cfg SMARTHOST_HOST)" ]; then
+    if outbound25; then d_ok "outgoing port 25 is open"; else d_fail "outgoing port 25 is blocked: mail cannot leave this server"; fi
+  fi
+  if resolver_ok; then
+    p=$(awk -F. '{print $4"."$3"."$2"."$1}' <<<"$(cfg PUBLIC_IPV4)")
+    out=$(dig +short +time=4 +tries=1 @127.0.0.1 "$p.zen.spamhaus.org" A 2>/dev/null | grep -E '^127\.0\.0\.' | tr '\n' ' ') || true
+    if [ -n "$out" ]; then d_warn "$(cfg PUBLIC_IPV4) is on the Spamhaus list ($out): see https://check.spamhaus.org"; else d_ok "not on the Spamhaus list"; fi
+  else d_warn "the local DNS resolver does not work: no DANE, weaker spam checks"; fi
+
+  if [ -n "$up" ]; then
+    n=$(cli query QueuedMessage --json 2>/dev/null | grep -c .)
+    if [ "$n" -gt 100 ]; then d_warn "$n messages are waiting to be sent"; else d_ok "$n messages waiting to be sent"; fi
+    n=$(cli query Task --json 2>/dev/null | jq -r 'select(.status == "Failed" or (.status | type == "object" and ."@type" == "Failed")).id' | wc -l)
+    if [ "$n" -gt 0 ]; then d_warn "$n background tasks failed; see Management > Tasks in the admin panel"; fi
+  fi
+  n=$(df -P "$DATA" | awk 'NR==2 {print int($5)}')
+  if [ "$n" -ge 90 ]; then d_fail "disk $n% full"; elif [ "$n" -ge 80 ]; then d_warn "disk $n% full"; else d_ok "disk $n% full"; fi
+
+  age=$((($(date +%s) - $(cat "$STATE/backup" 2>/dev/null || stat -c %Y "$STATE/bootstrapped")) / 3600))
+  if [ "$age" -gt 30 ]; then d_fail "the last backup is $age hours old"; elif [ ! -e "$STATE/backup" ]; then d_warn "no backup yet; the first runs tonight, or now with: mailctl backup"
+  else d_ok "last backup $age hours ago"; fi
+  if [ -z "$(cfg RESTIC_REPOSITORY)" ]; then d_warn "no off-site backups: set RESTIC_REPOSITORY in $CONFIG"; fi
+
+  v=$(current_version)
+  if out=$(advisories "$v" 2>/dev/null); then
+    if [ -z "$out" ]; then d_ok "no published vulnerability affects Stalwart $v"
+    elif grep -qE '^(high|critical)' <<<"$out"; then d_fail "Stalwart $v has known serious vulnerabilities; get a newer mailctl and run its upgrade: $(tr '\n' ';' <<<"$out")"
+    else d_warn "Stalwart $v has known vulnerabilities: $(tr '\n' ';' <<<"$out")"; fi
+  else d_warn "the list of vulnerabilities could not be read from GitHub"; fi
+  if out=$(curl -fsS --max-time 20 -A mailctl "https://api.github.com/repos/stalwartlabs/stalwart/releases/tags/v$v" 2>/dev/null) &&
+    jq -r '.body // ""' <<<"$out" | grep -qi 'has been withdrawn'; then d_fail "Stalwart $v was withdrawn by its developers; get a newer mailctl"; fi
+  NEWER=$(newer_release "$v") # news, not a problem: the exit code stays as it is
+  if [ -n "$NEWER" ]; then
+    printf '  new   Stalwart %s is out since %s; it needs a newer mailctl\n' "${NEWER% *}" "${NEWER#* }" >&2
+    REPORT+="new   Stalwart ${NEWER% *} is out since ${NEWER#* }; it needs a newer mailctl"$'\n'
+  fi
+  if [ -e /var/run/reboot-required ]; then d_warn "Ubuntu needs a restart to finish its security updates"; fi
+  if sshd_settings | grep -qx 'passwordauthentication yes'; then d_warn "SSH accepts passwords; keys only is safer"; fi
+
+  if [ -n "${FLAG[notify]:-}" ]; then doctor_notify; fi
+  if [ "$DOCTOR_FAIL" = 1 ]; then return 3; elif [ "$DOCTOR_WARN" = 1 ]; then return 1; fi
+}
+call_url() { # KEY CURL_OPTIONS...; these addresses are secrets, so they stay out of the argument list
+  local key=$1; shift
+  curl -fsS --max-time 20 -o /dev/null -K <(printf 'url = "%s"\n' "$(sed 's/[\\"]/\\&/g' <<<"${CFG[$key]}")") "$@"
+}
+mail_postmaster() { # SUBJECT < text
+  # sent as the administrator through the server's own API, so that it is signed and passes DMARC
+  python3 -I -c '
+import json, sys, urllib.request
+subject, domain, token_file = sys.argv[1:]
+token, text = open(token_file).read().strip(), sys.stdin.read()
+def call(path, body=None):
+    r = urllib.request.Request("http://127.0.0.1:8080" + path, data=body and json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=30) as f: return json.load(f)
+mail, sub = "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"
+def jmap(*calls): return [r[1] for r in call("/jmap/", {"using": ["urn:ietf:params:jmap:core", mail, sub], "methodCalls": [[n, {"accountId": acc, **a}, str(i)] for i, (n, a) in enumerate(calls)]})["methodResponses"]]
+acc = call("/jmap/session")["primaryAccounts"][mail]
+ids, boxes = jmap(("Identity/get", {}), ("Mailbox/get", {"properties": ["role"]}))
+sender = next(i for i in ids["list"] if i["email"].endswith("@" + domain))
+drafts = next(b["id"] for b in boxes["list"] if b["role"] == "drafts")
+to = [{"email": "postmaster@" + domain}]
+res = jmap(
+    ("Email/set", {"create": {"m": {"mailboxIds": {drafts: True}, "from": [{"name": "mailctl", "email": sender["email"]}], "to": to,
+        "subject": subject, "textBody": [{"partId": "t", "type": "text/plain"}], "bodyValues": {"t": {"value": text}}}}}),
+    ("EmailSubmission/set", {"create": {"s": {"emailId": "#m", "identityId": sender["id"]}}, "onSuccessDestroyEmail": ["#s"]}))
+if not res[0].get("created") or not res[1].get("created"): sys.exit(json.dumps(res))
+' "$1" "${CFG[DOMAIN]}" "$TOKEN_FILE"
+}
+doctor_notify() {
+  local host=${CFG[HOSTNAME_FQDN]} text
+  if [ "$DOCTOR_FAIL" = 1 ]; then
+    text=$(grep '^FAIL' <<<"$REPORT")
+    if [ -n "$(cfg ALERT_URL)" ]; then call_url ALERT_URL -H 'Content-Type: text/plain' --data-binary @- <<<"$host: $text" || warn "the alert could not be sent"; fi
+    mail_postmaster "$host needs attention" <<<"$REPORT" || warn "the report could not be mailed"
+  elif [ -n "$(cfg HEARTBEAT_URL)" ]; then call_url HEARTBEAT_URL < /dev/null || true; fi
+  # one message per release, two weeks after it came out: young releases are sometimes withdrawn
+  if [ -n "$NEWER" ] && [ "$(cat "$STATE/announced" 2>/dev/null)" != "${NEWER% *}" ] &&
+    [ $((($(date +%s) - $(date -d "${NEWER#* }" +%s)) / 86400)) -ge 14 ]; then
+    if mail_postmaster "$host: Stalwart ${NEWER% *} is available" <<<"Stalwart ${NEWER% *} came out on ${NEWER#* }; this server runs $(current_version).
+Nothing is wrong. When it suits you, get a newer mailctl and run: sudo bash mailctl upgrade"; then echo "${NEWER% *}" | write_file 600 "$STATE/announced"
+    else warn "the news about a new version could not be mailed"; fi
+  fi
+}
+
+# --------------------------------------------------------------------- export
+drop_export_admin() { local id; id=$(account_id "$EXPORT_ADMIN"); if [ -n "$id" ]; then cli delete Account --ids "$id" >/dev/null; fi; }
+cmd_export() { # standard formats, so that the mail can move to any other server
+  need_root; load_installed_config
+  local dir=${ARGS[0]:-} pw did; [ -n "$dir" ] || usage_error "usage: mailctl export DIR"
+  if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then die "$dir is not empty"; fi
+  lock; tmpdir; mkdir -p "$dir"; step "Exporting all mailboxes"
+  # a temporary administrator opens each mailbox; it is removed even on failure
+  EXPORT_ADMIN=mailctl-export@${CFG[DOMAIN]} pw=$(random_password) did=$(domain_id "${CFG[DOMAIN]}")
+  ON_EXIT=drop_export_admin; drop_export_admin
+  jq -Rnc --arg d "$did" '{name: "mailctl-export", domainId: $d, roles: {"@type": "Admin"}, credentials: {"0": {"@type": "Password", secret: input}}}' <<<"$pw" |
+    cli create Account/User --stdin >/dev/null || die "the export could not be prepared"
+  { echo "$EXPORT_ADMIN"; echo "$pw"; cli query Account --fields emailAddress --json | jq -r .emailAddress | grep -vxF "$EXPORT_ADMIN"; } > "$TMP/users"
+  python3 -I <(export_program) "$dir" < "$TMP/users" || die "the export is incomplete"
+  drop_export_admin; ON_EXIT=''; CURRENT_STEP=''; ok "exported to $dir"
+}
+export_program() { cat <<'PY'
+import base64, imaplib, json, mailbox, os, re, ssl, sys, time, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+out = sys.argv[1]
+admin, password, *users = sys.stdin.read().split("\n")
+users = [u for u in users if u]
+base = "http://127.0.0.1:8080"
+tls = ssl.create_default_context(); tls.check_hostname = False; tls.verify_mode = ssl.CERT_NONE  # loopback only
+imaplib._MAXLINE = 100_000_000
+
+def request(user, method, url, body=None, headers=None):
+    auth = base64.b64encode(f"{user}%{admin}:{password}".encode()).decode()
+    r = urllib.request.Request(urllib.parse.urljoin(base, url), data=body, method=method, headers={"Authorization": "Basic " + auth, **(headers or {})})
+    with urllib.request.urlopen(r, timeout=120) as f: return f.read()
+
+def safe(name): return re.sub(r"[^\w@.+ -]", "_", name).strip(". ") or "_"
+
+def mail(user, target):
+    imap = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=tls, timeout=300)
+    imap.login(f"{user}%{admin}", password)
+    root = mailbox.Maildir(target, create=True); count = 0
+    for line in imap.list()[1]:
+        if isinstance(line, tuple): line = line[0].rsplit(b"{", 1)[0] + b'"' + line[1] + b'"'
+        m = re.match(rb'\((.*?)\) (?:"(.)"|NIL) (.+)$', line or b"")
+        if not m or b"\\Noselect" in m[1] or b"\\NonExistent" in m[1]: continue
+        raw = m[3].decode(); raw = raw[1:-1].replace('\\"', '"').replace("\\\\", "\\") if raw.startswith('"') else raw
+        name = raw  # Maildir folders keep the IMAP spelling of non-English names, as Dovecot does
+        if name.split("/")[0] == "Shared Folders": continue
+        box = root if name.upper() == "INBOX" else root.add_folder(".".join(p.replace(".", "_") for p in name.split("/")))
+        ok, data = imap.select('"' + raw.replace("\\", "\\\\").replace('"', '\\"') + '"', readonly=True)
+        if ok != "OK": raise RuntimeError(f"{user}: cannot open {name}")
+        expected = int(data[0]); uids = imap.uid("SEARCH", None, "ALL")[1][0].split(); got = 0
+        for uid in uids:
+            ok, data = imap.uid("FETCH", uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
+            part = next((p for p in data if isinstance(p, tuple)), None)
+            if ok != "OK" or part is None: raise RuntimeError(f"{user}: cannot read message {uid} in {name}")
+            meta = part[0] + b"".join(p for p in data if isinstance(p, bytes))
+            msg = mailbox.MaildirMessage(part[1]); msg.set_subdir("cur")
+            flags = {f.lower() for f in imaplib.ParseFlags(meta)}
+            msg.set_flags("".join(c for c, f in (("D", b"\\draft"), ("F", b"\\flagged"), ("R", b"\\answered"), ("S", b"\\seen"), ("T", b"\\deleted")) if f in flags))
+            when = imaplib.Internaldate2tuple(meta)
+            if when: msg.set_date(time.mktime(when))
+            key = box.add(msg)
+            # mailbox re-serialises messages; keep the original bytes
+            path = os.path.join(box._path, box._lookup(key)); stamp = os.stat(path).st_mtime
+            with open(path, "wb") as f: f.write(part[1].replace(b"\r\n", b"\n"))
+            os.utime(path, (stamp, stamp)); got += 1
+        if got < expected: raise RuntimeError(f"{user}: {name} has {expected} messages, exported {got}")
+        count += got
+    imap.logout(); return count
+
+D = "{DAV:}"
+def dav(user, kind, prop, ext, target):
+    found = 0
+    def propfind(url, depth): return ET.fromstring(request(user, "PROPFIND", url, headers={"Depth": depth}))
+    home = f"/dav/{kind}/{urllib.parse.quote(user)}/"
+    for r in propfind(home, "1").findall(D + "response"):
+        href = r.findtext(D + "href")
+        if r.find(f".//{D}resourcetype/{prop}") is None: continue
+        title = r.findtext(f".//{D}displayname") or href.strip("/").split("/")[-1]
+        folder = os.path.join(target, safe(title)); n = 1
+        while os.path.exists(folder): n += 1; folder = os.path.join(target, f"{safe(title)} {n}")
+        os.makedirs(folder)
+        for i in propfind(href, "1").findall(D + "response"):
+            item = i.findtext(D + "href")
+            if item.rstrip("/") == href.rstrip("/") or i.find(f".//{D}resourcetype/{D}collection") is not None: continue
+            leaf = safe(urllib.parse.unquote(item.rstrip("/").split("/")[-1])); leaf = leaf if leaf.endswith(ext) else leaf + ext
+            with open(os.path.join(folder, leaf), "wb") as f: f.write(request(user, "GET", item))
+            found += 1
+    return found
+
+def sieve(user, target):
+    s = json.loads(request(user, "GET", "/jmap/session")); cap = "urn:ietf:params:jmap:sieve"
+    account = next((a for a, v in s["accounts"].items() if v["name"] == user), s["primaryAccounts"].get(cap))
+    if not account or cap not in s["capabilities"]: return 0
+    body = json.dumps({"using": ["urn:ietf:params:jmap:core", cap], "methodCalls": [["SieveScript/get", {"accountId": account, "ids": None}, "0"]]}).encode()
+    res = json.loads(request(user, "POST", "/jmap/", body, {"Content-Type": "application/json"}))["methodResponses"][0]
+    if res[0] != "SieveScript/get": raise RuntimeError(f"{user}: filters: {res[1]}")
+    for x in res[1]["list"]:
+        os.makedirs(target, exist_ok=True)
+        path = urllib.parse.urlsplit(s["downloadUrl"]).path.replace("{accountId}", account).replace("{blobId}", x["blobId"]).replace("{name}", "script").replace("{type}", "application%2Fsieve")
+        with open(os.path.join(target, safe(x["name"] or x["id"]) + (".active" if x["isActive"] else "") + ".sieve"), "wb") as f: f.write(request(user, "GET", path))
+    return len(res[1]["list"])
+
+for user in users:
+    top = os.path.join(out, safe(user)); os.makedirs(top, mode=0o700)
+    print(f"  {user}: {mail(user, os.path.join(top, 'Maildir'))} messages,",
+          dav(user, "cal", "{urn:ietf:params:xml:ns:caldav}calendar", ".ics", os.path.join(top, "calendars")), "events,",
+          dav(user, "card", "{urn:ietf:params:xml:ns:carddav}addressbook", ".vcf", os.path.join(top, "contacts")), "contacts,",
+          sieve(user, os.path.join(top, "sieve")), "filters", file=sys.stderr)
+PY
+}
+
+# ------------------------------------------------------------------ uninstall
+cmd_uninstall() {
+  need_root
+  [ -d "$ETC" ] || die "mailctl has installed nothing here"
+  if [ -n "${FLAG[purge]:-}" ]; then confirm "Delete the mail server, ALL mail, all accounts and the local backups for good? Off-site copies stay."
+  else confirm "Remove the mail server? Mail, settings and backups are kept."; fi
+  lock; step "Removing the mail server"
+  systemctl disable -q --now mailctl-activate.timer mailctl-backup.timer mailctl-doctor.timer 2>/dev/null || true
+  systemctl disable -q --now "$UNIT" 2>/dev/null || true; remove_isolation
+  if [ -e "$STATE/firewall-rules" ]; then
+    # SSH stays open; only the mail ports that mailctl opened are closed
+    local p; while IFS= read -r p; do if [[ " $MAIL_PORTS " == *" $p "* ]]; then ufw delete allow "$p/tcp" >/dev/null 2>&1 || true; fi; done < "$STATE/firewall-rules"
+    rm -f "$STATE/firewall-rules"
+  fi
+  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR"/mailctl-{activate,backup,doctor}.{service,timer} "$SELF"
+  rm -rf "$OPT" "$CACHE" /var/lib/mailctl
+  rm -f /etc/unbound/unbound.conf.d/mailctl.conf
+  if [ -e "$STATE/unbound-ours" ]; then systemctl disable -q --now unbound 2>/dev/null || true; systemctl unmask -q unbound-resolvconf.service 2>/dev/null || true; fi
+  if compgen -G '/usr/local/share/ca-certificates/mailctl-acme-*.crt' >/dev/null; then rm -f /usr/local/share/ca-certificates/mailctl-acme-*.crt; update-ca-certificates --fresh >/dev/null 2>&1 || true; fi
+  systemctl daemon-reload
+  if [ -n "${FLAG[purge]:-}" ]; then rm -rf "$ETC" /etc/stalwart "$DATA" "$BACKUPS" "$CREDENTIALS"; userdel stalwart 2>/dev/null || true; ok "everything removed"
+  else ok "removed; mail stays in $DATA, settings in $ETC. 'mailctl install' brings the server back"; fi
+  CURRENT_STEP=''
+}
+
+cmd_help() {
+  cat <<EOF
+mailctl $MAILCTL_VERSION - Stalwart ${PIN[STALWART_VERSION]} mail server for Ubuntu 24.04 and 26.04
+
+  install [--config FILE] [--yes] [--dry-run]   install, or repair and continue an installation
+  activate                    request the trusted certificate once DNS is ready
+  doctor                      check everything: service, DNS, certificate, backups, vulnerabilities
+  dns show | check            print the DNS records | compare them with live DNS
+  dns dmarc none|quarantine|reject      dns mta-sts testing|enforce
+  dkim rotate | activate [DOMAIN]
+  user add|passwd|del ADDRESS           user alias ADDRESS ALIAS        user list
+  domain add NAME             domain list
+  backup [list]               restore [BUNDLE]
+  restore --from-restic --config FILE   rebuild the server on a clean machine
+  upgrade                     bring the server to the version in this mailctl
+  export DIR                  save all mail, calendars and contacts in standard formats
+  unban IP                    uninstall [--purge]
+EOF
+}
+
+main() {
+  local c=${1:-help}; if [ $# -gt 0 ]; then shift; fi
+  parse_options "$@"
+  case $c in
+    install|activate|doctor|dns|dkim|user|domain|backup|restore|upgrade|export|unban|uninstall|help) "cmd_$c" ;;
+    version|--version) echo "mailctl $MAILCTL_VERSION (Stalwart ${PIN[STALWART_VERSION]})" ;;
+    --help|-h) cmd_help ;;
+    *) usage_error "unknown command: $c (see: mailctl help)" ;;
+  esac
+}
+main "$@"
