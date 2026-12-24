@@ -1,44 +1,44 @@
-# mailctl: почтовый сервер одним скриптом
+# mailctl: a mail server from one script
 
-Ставит на чистую Ubuntu 24.04 или 26.04 почтовый сервер [Stalwart](https://stalw.art) 1.3.2 и дальше им управляет: сертификаты, DNS, пользователи, резервные копии, обновления, проверки.
+Installs the [Stalwart](https://stalw.art) 1.3.2 mail server on a clean Ubuntu 24.04 or 26.04 and manages it afterwards: certificates, DNS, users, backups, upgrades, health checks.
 
-Что получается: приём и отправка почты, IMAP, JMAP, календари и контакты (CalDAV, CardDAV), антиспам, подписи DKIM, политики SPF, DMARC, MTA-STS, TLS-отчёты, веб-панель администратора. Веб-почты в этой версии нет: пользователи подключают обычную почтовую программу.
+What you get: sending and receiving mail, IMAP, JMAP, calendars and contacts (CalDAV, CardDAV), spam filtering, DKIM signatures, SPF, DMARC and MTA-STS policies, TLS reports, and a web admin panel. This version has no webmail: users connect with an ordinary mail app.
 
-> **Состояние:** тесты проходят на Ubuntu 24.04 и 26.04 в изолированной среде. На реальном сервере с настоящим доменом скрипт ещё не проверен: Let's Encrypt, PTR, порт 25, доставка в Gmail и Outlook, облачные DNS-провайдеры, хранилища S3 и B2, ARM. Начните с запасного домена.
+> **Status:** the tests pass on Ubuntu 24.04 and 26.04 in an isolated lab. The script has not yet been tried on a real server with a real domain, so these are untested: Let's Encrypt, PTR, port 25, delivery to Gmail and Outlook, cloud DNS providers, S3 and B2 storage, ARM. Start with a spare domain.
 
-## Что нужно
+## Requirements
 
-- Сервер с Ubuntu 24.04 или 26.04, от 2 ГБ памяти (лучше 4 ГБ) и от 40 ГБ диска, с постоянным IPv4.
-- Свой домен и доступ к его DNS.
-- **Открытый исходящий порт 25.** Многие хостинги закрывают его по умолчанию, открыть просят в поддержке. Если не открывают, нужен внешний SMTP-сервис (настройки `SMARTHOST_*`).
-- Возможность задать обратную запись (PTR) для IP. Она настраивается у хостинга, не в DNS домена.
+- A server with Ubuntu 24.04 or 26.04, at least 2 GB of memory (4 GB is better), at least 40 GB of disk and a static IPv4 address.
+- Your own domain and access to its DNS.
+- **Outgoing port 25 open.** Many hosting providers block it by default and open it on request. If yours refuses, you need an external SMTP service (the `SMARTHOST_*` settings).
+- A way to set the reverse DNS record (PTR) of the IP address. This is done at the hosting provider, not in the DNS of the domain.
 
-## Установка
+## Installation
 
-Скачайте `mailctl` на сервер и запустите:
+Download `mailctl` to the server and run it:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/Pa1amar/mailctl/main/mailctl
 sudo bash mailctl install
 ```
 
-Скрипт спросит домен, имя первого ящика и имя сервера, покажет план и попросит подтверждение. Занимает 1–3 минуты. В конце он один раз покажет пароли: сохраните их.
+The script asks for the domain, the name of the first mailbox and the name of the server, shows its plan and asks you to confirm. It takes 1–3 minutes. At the end it shows the passwords once: save them.
 
-Дальше три шага вручную:
+Three steps are left to you:
 
-1. Внесите DNS-записи, которые напечатал скрипт (повторно: `mailctl dns show`).
-2. Попросите хостинг поставить PTR: IP сервера → `mail.ваш-домен`.
-3. Подождите. Сертификат сервер запросит сам, как только увидит записи (проверяет каждые 10 минут). Быстрее: `mailctl activate`.
+1. Add the DNS records that the script printed (to see them again: `mailctl dns show`).
+2. Ask the hosting provider to set the PTR record: server IP → `mail.your-domain`.
+3. Wait. The server requests a certificate by itself as soon as it sees the records (it checks every 10 minutes). To do it now: `mailctl activate`.
 
-Проверка всего сразу:
+Check everything at once:
 
 ```bash
 sudo mailctl doctor
 ```
 
-До первого реального использования включите второй фактор администратору: `https://mail.ваш-домен/account`.
+Before you use the server for real mail, turn on two-factor login for the administrator: `https://mail.your-domain/account`.
 
-### Без вопросов
+### Without questions
 
 ```bash
 cat > mail.conf <<'E'
@@ -51,127 +51,127 @@ E
 sudo bash mailctl install --config mail.conf --yes
 ```
 
-Без терминала пароли попадают в `/root/mailctl-credentials`; прочитайте и удалите файл. Посмотреть план, ничего не меняя: `--dry-run`. Если установка прервалась, запустите её снова: она продолжит с того же места.
+Without a terminal the passwords go to `/root/mailctl-credentials`; read the file, then delete it. To see the plan without changing anything, use `--dry-run`. If the installation is interrupted, run it again: it continues where it stopped.
 
-## Настройка почтовой программы
+## Mail app settings
 
-| | Сервер | Порт | Шифрование |
+| | Server | Port | Encryption |
 |---|---|---|---|
-| Входящая (IMAP) | `mail.ваш-домен` | 993 | SSL/TLS |
-| Исходящая (SMTP) | `mail.ваш-домен` | 465 | SSL/TLS |
+| Incoming (IMAP) | `mail.your-domain` | 993 | SSL/TLS |
+| Outgoing (SMTP) | `mail.your-domain` | 465 | SSL/TLS |
 
-Логин — полный адрес. Многие программы найдут эти настройки сами.
+The login is the full address. Many apps find these settings by themselves.
 
-## Каждый день
+## Everyday commands
 
-| Команда | Что делает |
+| Command | What it does |
 |---|---|
-| `mailctl user add anna@example.com` | создаёт ящик и печатает пароль; с `--password-stdin` берёт ваш |
-| `mailctl user passwd АДРЕС` | новый пароль |
-| `mailctl user alias АДРЕС ПСЕВДОНИМ` | дополнительный адрес |
-| `mailctl user del АДРЕС` | удаляет ящик со всей почтой |
-| `mailctl user list` | список ящиков |
-| `mailctl domain add second.com` | ещё один домен |
-| `mailctl backup list` | список резервных копий |
-| `mailctl dkim rotate`, затем `mailctl dkim activate` | замена ключей DKIM: первая команда печатает новые записи DNS, вторая включает ключи |
-| `mailctl unban IP` | снимает блокировку после неверных паролей |
-| `mailctl doctor` | полная проверка |
-| `mailctl export КАТАЛОГ` | вся почта, календари и контакты в открытых форматах, для переезда на другой сервер |
+| `mailctl user add anna@example.com` | creates a mailbox and prints its password; with `--password-stdin` it takes yours |
+| `mailctl user passwd ADDRESS` | sets a new password |
+| `mailctl user alias ADDRESS ALIAS` | adds another address |
+| `mailctl user del ADDRESS` | deletes the mailbox with all its mail |
+| `mailctl user list` | lists the mailboxes |
+| `mailctl domain add second.com` | adds another domain |
+| `mailctl backup list` | lists the backups |
+| `mailctl dkim rotate`, then `mailctl dkim activate` | replaces the DKIM keys: the first command prints the new DNS records, the second starts using the keys |
+| `mailctl unban IP` | lifts a ban caused by wrong passwords |
+| `mailctl doctor` | checks everything |
+| `mailctl export DIR` | writes all mail, calendars and contacts in open formats, for a move to another server |
 
-Панель администратора: `https://mail.ваш-домен/admin`.
+Admin panel: `https://mail.your-domain/admin`.
 
-## Ужесточение политик
+## Tightening the policies
 
-Новый домен начинает с мягких настроек, чтобы ошибка в DNS не привела к потере писем.
+A new domain starts with mild settings, so that a DNS mistake does not cost you mail.
 
-- Через 2–4 недели, если отчёты DMARC чистые: `mailctl dns dmarc quarantine`, ещё через месяц `mailctl dns dmarc reject`. Команда печатает запись, её нужно обновить в DNS.
-- Через неделю работы с сертификатом: `mailctl dns mta-sts enforce`.
+- After 2–4 weeks, if the DMARC reports are clean: `mailctl dns dmarc quarantine`; a month later `mailctl dns dmarc reject`. The command prints a record that you have to update in DNS.
+- After a week with a working certificate: `mailctl dns mta-sts enforce`.
 
-## Резервные копии
+## Backups
 
-Каждую ночь скрипт сохраняет всё локально в `/var/backups/mailctl` и, если задан `RESTIC_REPOSITORY`, отправляет зашифрованную копию наружу. **Без внешней копии потеря сервера означает потерю почты.** Настройка: впишите `RESTIC_REPOSITORY` и ключи в `/etc/mailctl/config`, затем `mailctl backup`.
+Every night the script saves everything locally in `/var/backups/mailctl` and, if `RESTIC_REPOSITORY` is set, sends an encrypted copy off the server. **Without an off-site copy, losing the server means losing the mail.** To set it up, put `RESTIC_REPOSITORY` and its keys into `/etc/mailctl/config`, then run `mailctl backup`.
 
-Ключ шифрования лежит в `/etc/mailctl/restic-password`. Сохраните его вне сервера: без него внешнюю копию не открыть.
+The encryption key is in `/etc/mailctl/restic-password`. Keep a copy outside the server: the off-site backup cannot be opened without it.
 
-Вернуть почту на этом же сервере:
+To bring the mail back on the same server:
 
 ```bash
 sudo mailctl restore
 ```
 
-Поднять сервер заново на чистой машине:
+To rebuild the server on a clean machine:
 
 ```bash
 cat > restore.conf <<'E'
 RESTIC_REPOSITORY=s3:https://s3.example.net/mail-backup
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
-RESTIC_PASSWORD=ключ-шифрования
+RESTIC_PASSWORD=your-encryption-key
 E
 sudo bash mailctl restore --from-restic --config restore.conf
 ```
 
-Если в одном хранилище лежат копии нескольких серверов, добавьте `HOSTNAME_FQDN` нужного.
+If one repository holds copies of several servers, add the `HOSTNAME_FQDN` of the one you want.
 
-Затем направьте A/AAAA и PTR на новый IP. Пароли, письма, ключи DKIM и политика DMARC вернутся такими, какими были в день копии. Проверьте восстановление на запасной машине один раз заранее, пока ничего не случилось.
+Then point the A/AAAA and PTR records at the new IP. Passwords, mail, DKIM keys and the DMARC policy come back as they were on the day of the backup. Try a restore on a spare machine once, before you need it.
 
-## Обновления
+## Upgrades
 
-Ubuntu обновляет себя сама. Stalwart сам не обновляется, это сделано намеренно: версии и контрольные суммы зашиты в скрипт.
+Ubuntu installs its security updates by itself. Stalwart does not update by itself, and that is deliberate: its version and checksums are fixed in the script.
 
-Каждое утро `doctor` сверяет установленную версию со списком уязвимостей Stalwart. Если находит серьёзную, пишет на `postmaster@ваш-домен`. Тогда нужен новый `mailctl` с новой версией внутри:
+Every morning `doctor` compares the installed version with the list of Stalwart vulnerabilities. If it finds a serious one, it writes to `postmaster@your-domain`. You then need a newer `mailctl` that carries the new version:
 
 ```bash
 sudo bash mailctl upgrade
 ```
 
-На время обновления сервер отключается от сети, снимает копию данных и проверяет новую версию. Если что-то не так, возвращает старую версию вместе с почтой. Отправители за это время письма не теряют: их серверы повторят попытку.
+During the upgrade the server is cut off from the network, copies its data and tests the new version. If anything is wrong, it brings back the old version together with the mail. Mail sent to you in the meantime is not lost: the sending servers try again.
 
-О каждой новой версии `doctor` сообщает строкой `new`. Письмо на `postmaster@ваш-домен` приходит один раз, через две недели после выхода: свежие версии иногда отзывают.
+`doctor` reports every new version on a line marked `new`. The message to `postmaster@your-domain` comes once, two weeks after the release, because young releases are sometimes withdrawn.
 
-Новый `mailctl` собирает `tools/new-version.sh` (нужен Linux с `curl`, `jq` и `cosign`). Он берёт текущие версии всех четырёх компонентов, сверяет суммы SHA-256 и подпись сервера и пишет `mailctl.new`; рабочий файл не меняет. Перед использованием прогоните на нём тесты, а `upgrade` сначала выполните на копии сервера:
+`tools/new-version.sh` builds a newer `mailctl` (it needs Linux with `curl`, `jq` and `cosign`). It takes the current versions of all four components, checks the SHA-256 sums and the signature of the server, and writes `mailctl.new`; the working file is not changed. Run the tests on the result before you use it, and try `upgrade` on a copy of the server first:
 
 ```bash
 bash tools/new-version.sh
 ```
 
-## Оповещения
+## Alerts
 
-В `/etc/mailctl/config`:
+In `/etc/mailctl/config`:
 
-- `ALERT_URL` — сюда уходит текст проблемы (подходит, например, адрес темы [ntfy](https://ntfy.sh));
-- `HEARTBEAT_URL` — сюда каждое утро приходит «всё хорошо» (например, healthchecks.io). Если сигнал пропал, сервер лежит.
+- `ALERT_URL`: receives the text of a problem (an [ntfy](https://ntfy.sh) topic address works, for example);
+- `HEARTBEAT_URL`: receives an "all is well" signal every morning (healthchecks.io, for example). If the signal stops, the server is down.
 
-Задайте хотя бы одно: письмо о том, что почта сломалась, само по почте не дойдёт.
+Set at least one of them: a message saying that mail is broken will not arrive by mail.
 
-## Все настройки
+## All settings
 
-| Настройка | Значение |
+| Setting | Value |
 |---|---|
-| `DOMAIN`, `FIRST_USER` | обязательные |
-| `HOSTNAME_FQDN` | имя сервера, по умолчанию `mail.домен` |
-| `PUBLIC_IPV4`, `PUBLIC_IPV6` | определяются сами |
-| `ACME_EMAIL` | адрес для Let's Encrypt, по умолчанию `postmaster@домен` |
-| `SMARTHOST_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_SPF` | отправка через внешний SMTP-сервис |
-| `DNS_PROVIDER`, `DNS_TOKEN` | автоматическая запись DNS (Cloudflare, Hetzner, DigitalOcean и другие). Проверена только с RFC 2136; с облачными провайдерами сверьте итог командой `mailctl dns check` |
-| `DNS_PROVIDER_FILE` | файл с настройками провайдера, если одного токена мало |
-| `KEEP_DNS_TOKEN` | `yes` оставляет токен на сервере: нужно для DANE |
-| `TAKE_OVER_DNS` | `yes` разрешает заменить существующие MX и SPF |
-| `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `AWS_*`, `B2_*` | внешние копии |
-| `ALERT_URL`, `HEARTBEAT_URL` | оповещения |
-| `FIREWALL` | `no` не трогает файрвол |
+| `DOMAIN`, `FIRST_USER` | required |
+| `HOSTNAME_FQDN` | name of the server, `mail.DOMAIN` by default |
+| `PUBLIC_IPV4`, `PUBLIC_IPV6` | detected automatically |
+| `ACME_EMAIL` | address for Let's Encrypt, `postmaster@DOMAIN` by default |
+| `SMARTHOST_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_SPF` | sending through an external SMTP service |
+| `DNS_PROVIDER`, `DNS_TOKEN` | automatic DNS records (Cloudflare, Hetzner, DigitalOcean and others). Tested only with RFC 2136; with a cloud provider, check the result with `mailctl dns check` |
+| `DNS_PROVIDER_FILE` | file with the provider settings, when one token is not enough |
+| `KEEP_DNS_TOKEN` | `yes` keeps the token on the server: needed for DANE |
+| `TAKE_OVER_DNS` | `yes` allows existing MX and SPF records to be replaced |
+| `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `AWS_*`, `B2_*` | off-site backups |
+| `ALERT_URL`, `HEARTBEAT_URL` | alerts |
+| `FIREWALL` | `no` leaves the firewall alone |
 
-После правки `/etc/mailctl/config` запустите `mailctl install`. С автоматическим DNS вручную остаются A/AAAA сервера и запись DMARC.
+After you edit `/etc/mailctl/config`, run `mailctl install`. Even with automatic DNS, the A/AAAA records of the server and the DMARC record have to be added by hand.
 
-## Если что-то не так
+## Troubleshooting
 
-| Симптом | Что делать |
+| Symptom | What to do |
 |---|---|
-| Письма не уходят | `mailctl doctor`: обычно закрыт порт 25 |
-| Не уходят письма на один домен | возможно, у него сломана подпись DNSSEC: сервер такому домену намеренно не доставляет |
-| Письма попадают в спам | проверьте PTR и `mailctl dns check`; новый IP набирает репутацию несколько недель |
-| Нет сертификата | `mailctl activate` покажет причину |
-| Сервер не отвечает | `journalctl -u stalwart -n 50` |
-| Пользователь не может войти | `mailctl unban ЕГО_IP`: сто неверных паролей за день блокируют адрес на сутки |
+| Mail does not go out | `mailctl doctor`: usually port 25 is blocked |
+| Mail to one domain does not go out | its DNSSEC signature may be broken: the server deliberately does not deliver to such a domain |
+| Mail lands in spam | check the PTR record and `mailctl dns check`; a new IP takes several weeks to earn a reputation |
+| No certificate | `mailctl activate` shows the reason |
+| The server does not answer | `journalctl -u stalwart -n 50` |
+| A user cannot log in | `mailctl unban THEIR_IP`: a hundred wrong passwords in a day ban the address for a day |
 
-Удаление: `mailctl uninstall` оставляет почту и настройки, `mailctl uninstall --purge` стирает всё.
+Removal: `mailctl uninstall` keeps the mail and the settings, `mailctl uninstall --purge` erases everything.

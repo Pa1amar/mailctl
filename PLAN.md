@@ -1,170 +1,170 @@
-# План: современный почтовый сервер с установкой одним скриптом
+# Plan: a modern mail server installed by one script
 
-Дата: 2026-12-23.
-Статус: этапы 0–3 выполнены. Готовы скрипт [mailctl](mailctl), инструкция [README.md](README.md), тесты в `tests/`. Этап 4 требует домена и VPS. Отличия от плана собраны в разделе 7.
+Date: 2026-12-23.
+Status: stages 0–3 are done. The [mailctl](mailctl) script, the [README](README.md) and the tests in `tests/` are ready. Stage 4 needs a domain and a VPS. Section 7 lists where the result differs from the plan.
 
-## 1. Что получится
+## 1. The result
 
-Один файл `mailctl` запускается на чистом VPS с Ubuntu Server и разворачивает сервер:
+One file, `mailctl`, runs on a clean VPS with Ubuntu Server and sets up:
 
-- почта: SMTP, IMAP, JMAP, фильтры Sieve;
-- календари и контакты: CalDAV, CardDAV;
-- антиспам, автоматические сертификаты TLS, веб-панель администратора;
+- mail: SMTP, IMAP, JMAP, Sieve filters;
+- calendars and contacts: CalDAV, CardDAV;
+- spam filtering, automatic TLS certificates, a web admin panel;
 - SPF, DKIM, DMARC, MTA-STS, TLS-RPT;
-- шифрованные резервные копии вне сервера и проверенное восстановление.
+- encrypted off-site backups and a tested restore.
 
-Веб-почты в первой версии нет (причина в разделе 3). Почта читается в Thunderbird, Apple Mail, на iOS и Android.
+The first version has no webmail (section 3 says why). Mail is read in Thunderbird, Apple Mail, on iOS and Android.
 
-## 2. Ядро: Stalwart
+## 2. The core: Stalwart
 
-Выбран **Stalwart Community 1.3.2** (AGPL-3.0): один исполняемый файл на Rust вместо пяти и более отдельных служб.
+The choice is **Stalwart Community 1.3.2** (AGPL-3.0): one Rust executable instead of five or more separate services.
 
-| Вариант | За | Против | Решение |
+| Option | For | Against | Decision |
 |---|---|---|---|
-| Stalwart 1.3.2 | Всё в одном файле, JMAP, встроенные ACME, DKIM и DNS | Версии 1.0 всего два месяца, много уязвимостей | **Выбран** |
-| mailcow 2026-12a | Зрелая готовая связка, есть веб-почта | Docker, много контейнеров, Dovecot 2.3, PHP, около 6 ГБ RAM (оценка) | **Запасной** |
-| Postfix + Dovecot 2.4 + Rspamd | Самые проверенные компоненты | Нет JMAP, всю связку поддерживать нам | Отклонён |
+| Stalwart 1.3.2 | Everything in one file, JMAP, built-in ACME, DKIM and DNS | Version 1.0 is only two months old, many vulnerabilities | **Chosen** |
+| mailcow 2026-12a | Mature, ready-made stack, has webmail | Docker, many containers, Dovecot 2.3, PHP, about 6 GB of RAM (estimate) | **Fallback** |
+| Postfix + Dovecot 2.4 + Rspamd | The most proven components | No JMAP, the whole combination would be ours to maintain | Rejected |
 
-mox, Mailu, docker-mailserver и Maddy подробно не сравнивались.
+mox, Mailu, docker-mailserver and Maddy were not compared in detail.
 
-### Главный риск этого выбора
+### The main risk of this choice
 
-Что говорит против Stalwart:
+What speaks against Stalwart:
 
-- из 33 опубликованных уязвимостей проекта 28 вышли в декабре 2026 года, 7 из них высокой степени;
-- большинство приводит к отказу в обслуживании, но две серьёзнее: полный доступ к аккаунту через OAuth и пропуск проверки сертификата при MTA-STS;
-- семь релизов подряд, с 1.2.0 по 1.3.1, отозваны разработчиком;
-- исправления выходят только для самой новой минорной версии.
+- of the 33 published vulnerabilities of the project, 28 came out in December 2026, 7 of them of high severity;
+- most lead to denial of service, but two are worse: full account access through OAuth and a skipped certificate check with MTA-STS;
+- seven releases in a row, 1.2.0 to 1.3.1, were withdrawn by the developer;
+- fixes are made only for the newest minor version.
 
-Stalwart остаётся выбором, потому что запрос был на последние технологии и один скрипт. Условия:
+Stalwart remains the choice because the goal was the latest technology and a single script. The conditions:
 
-1. Лишнее выключено: Exchange-протоколы, POP3, динамическая регистрация OAuth-клиентов. Извлечение текста из вложений тоже, если это настраивается.
-2. Лимит памяти и автоперезапуск в systemd: атака на память перезапустит службу, но не положит весь сервер.
-3. **Условие перехода на mailcow:** удалённое выполнение кода без входа, обход аутентификации или потеря данных в версии 1.3.x или новее.
+1. Everything unneeded is off: Exchange protocols, POP3, dynamic registration of OAuth clients. So is text extraction from attachments, if it can be configured.
+2. A memory limit and automatic restart in systemd: an attack on memory restarts the service but does not take down the whole server.
+3. **When to move to mailcow:** remote code execution without login, an authentication bypass or data loss in version 1.3.x or later.
 
-## 3. Решения
+## 3. Decisions
 
-| Тема | Решение | Почему |
+| Topic | Decision | Why |
 |---|---|---|
-| ОС | Ubuntu Server 26.04 LTS, также 24.04 LTS; amd64 или arm64 | Долгая поддержка обеих версий. Все тесты запускаются на обеих версиях. Debian 13 возможен позже |
-| Ресурсы | 2 vCPU, 4 ГБ RAM, 40 ГБ диска | Лимиты кэшей Stalwart по умолчанию в сумме около 2,4 ГБ |
-| Запуск | Служба systemd с изоляцией, без Docker | Один файл не выигрывает от контейнера, а Docker усложняет сеть и файрвол |
-| Хранилище | RocksDB на локальном диске | Рекомендовано Stalwart для одного сервера |
-| Reverse proxy | Нет | Stalwart сам держит 443, IP клиентов не теряются |
-| Сертификаты | Let's Encrypt, TLS-ALPN-01 | Не нужны порт 80 и DNS-токен. Срок сократится до 64 дней в феврале 2027 и до 45 в феврале 2028, продление автоматическое |
-| Веб-почта | Нет в v1 | У Bulwark 47 уязвимостей, 3 критические. Его Lite-версия делит адрес с панелью администратора. Roundcube и SnappyMail требуют PHP |
-| Антивирус | Нет, опасные типы вложений повышают оценку спама | ClamAV занимает около 1,5 ГБ RAM (оценка) при низкой пользе |
-| Защита от подбора | Встроенная блокировка Stalwart | Второй инструмент не нужен |
-| Вход | TOTP или passkey обязателен для администратора, пароли приложений для клиентов | Администратор не имеет почтового ящика |
-| Файрвол | UFW, закрыто всё лишнее, существующие правила сохраняются | Штатный инструмент Ubuntu, по умолчанию выключен. Порт SSH открывается до включения. Вход SSH по паролю скрипт не меняет, `doctor` о нём предупреждает |
+| OS | Ubuntu Server 26.04 LTS, also 24.04 LTS; amd64 or arm64 | Both have long support. All tests run on both versions. Debian 13 is possible later |
+| Resources | 2 vCPU, 4 GB of RAM, 40 GB of disk | The default cache limits of Stalwart add up to about 2.4 GB |
+| Running | A sandboxed systemd service, no Docker | A single file gains nothing from a container, and Docker complicates the network and the firewall |
+| Storage | RocksDB on the local disk | Recommended by Stalwart for a single server |
+| Reverse proxy | None | Stalwart serves port 443 itself, client IPs are not lost |
+| Certificates | Let's Encrypt, TLS-ALPN-01 | Needs neither port 80 nor a DNS token. Lifetimes shrink to 64 days in February 2027 and to 45 in February 2028; renewal is automatic |
+| Webmail | None in v1 | Bulwark has 47 vulnerabilities, 3 of them critical. Its Lite version shares an address with the admin panel. Roundcube and SnappyMail need PHP |
+| Antivirus | None; dangerous attachment types raise the spam score | ClamAV takes about 1.5 GB of RAM (estimate) for little benefit |
+| Password guessing | Stalwart's built-in bans | A second tool is not needed |
+| Login | TOTP or a passkey is mandatory for the administrator, app passwords for clients | The administrator has no mailbox |
+| Firewall | UFW, everything unneeded closed, existing rules kept | Ubuntu's own tool, off by default. The SSH port is opened before it is turned on. The script does not change SSH password login; `doctor` warns about it |
 
-### DNS и доставляемость
+### DNS and deliverability
 
-- Сначала скрипт читает существующие MX, SPF, DKIM и DMARC. **Без подтверждения ничего не перезаписывается.** Найденный MX означает переезд с другого сервера, о нём будет отдельное предупреждение.
-- Есть токен DNS-провайдера: записи создаются автоматически. Нет токена: скрипт печатает готовую зону и проверяет её после внесения.
-- Токен после установки **удаляется**, потому что с ним взломщик сервера может перенаправить всю почту домена. Опция `--keep-dns-token` сохраняет его.
-- DMARC ведём сами: `none`, затем `quarantine`, затем `reject`. Stalwart по умолчанию сразу публикует `reject`, это может сломать другие источники писем домена.
-- DKIM: две подписи, RSA-2048 и Ed25519, потому что Ed25519 проверяют не все.
-- MTA-STS: сначала тестовый режим, затем `enforce`. TLS-RPT включён всегда.
-- DANE публикуется только при DNSSEC и сохранённом токене.
-- IPv6 для отправки включается только при настроенном PTR.
-- Если хостер закрывает порт 25, поддерживается отправка через внешний релей (`--smarthost`).
-- Не используем: DKIM2 (ещё черновик), BIMI (нужен платный сертификат).
+- The script first reads the existing MX, SPF, DKIM and DMARC records. **Nothing is overwritten without confirmation.** An existing MX means a move from another server and gets its own warning.
+- With a token of the DNS provider, records are created automatically. Without one, the script prints a ready zone and checks it once it has been added.
+- The token is **removed** after the installation, because anyone who breaks into the server could redirect all mail of the domain with it. The `--keep-dns-token` option keeps it.
+- The script manages DMARC itself: `none`, then `quarantine`, then `reject`. By default Stalwart publishes `reject` at once, which can break other sources of mail for the domain.
+- DKIM: two signatures, RSA-2048 and Ed25519, because not everyone checks Ed25519.
+- MTA-STS: testing mode first, then `enforce`. TLS-RPT is always on.
+- DANE is published only with DNSSEC and a kept token.
+- IPv6 is used for sending only when its PTR record is set.
+- If the hosting provider blocks port 25, mail can go through an external relay (`--smarthost`).
+- Not used: DKIM2 (still a draft), BIMI (needs a paid certificate).
 
-## 4. Скрипт `mailctl`
+## 4. The `mailctl` script
 
-Bash, один файл. Интерактивный режим или автоматический через `--config mail.env`, есть `--dry-run`.
+Bash, one file. It is interactive, or automatic with `--config mail.env`, and has `--dry-run`.
 
-| Команда | Действие |
+| Command | Action |
 |---|---|
-| `install` | Проверки, установка, настройка. Повторный запуск продолжает с места сбоя и ничего не ломает |
-| `doctor` | Служба, очередь, диск, сертификат, DNS, чёрные списки, возраст копии, уязвимости |
-| `dns` | Показать и проверить записи, перейти к следующему этапу DMARC |
-| `dkim rotate` | Сменить ключи DKIM |
-| `user` | Управление ящиками |
-| `backup`, `restore` | Шифрованная копия через restic в S3 или B2 и восстановление на новый сервер |
-| `upgrade` | Обновление с возвратом при сбое |
-| `export` | Выгрузка в Maildir, `.ics`, `.vcf` и Sieve, чтобы можно было уйти со Stalwart |
-| `uninstall` | Удаление. Данные сохраняются, если не указан `--purge` |
+| `install` | Checks, installation, configuration. A second run continues after a failure and breaks nothing |
+| `doctor` | Service, queue, disk, certificate, DNS, blocklists, age of the backup, vulnerabilities |
+| `dns` | Show and check the records, move to the next DMARC stage |
+| `dkim rotate` | Replace the DKIM keys |
+| `user` | Manage mailboxes |
+| `backup`, `restore` | An encrypted copy to S3 or B2 with restic, and a restore on a new server |
+| `upgrade` | An upgrade that rolls back on failure |
+| `export` | Maildir, `.ics`, `.vcf` and Sieve, so that you can leave Stalwart |
+| `uninstall` | Removal. The data stays unless `--purge` is given |
 
-**Проверки до установки:** root, ОС, процессор, RAM, диск, имя хоста, A/AAAA/PTR, входящий и исходящий порт 25, занятые порты, время, чёрные списки.
+**Checks before the installation:** root, OS, processor, RAM, disk, host name, A/AAAA/PTR, incoming and outgoing port 25, ports in use, time, blocklists.
 
-**Безопасность поставки:**
+**Supply chain:**
 
-- версии сервера, CLI, веб-панели и правил антиспама закреплены вместе с SHA-256; подпись сервера проверяется через Sigstore, когда версия попадает в скрипт;
-- официальный установщик Stalwart не используется, он ставит последнюю версию;
+- the versions of the server, the CLI, the web panel and the spam rules are pinned together with their SHA-256; the signature of the server is verified through Sigstore when a version is added to the script;
+- the official Stalwart installer is not used, because it installs the latest version.
 
-**Секреты** создаются на сервере, доступны только root. Пароль администратора показывается один раз.
+**Secrets** are created on the server and only root can read them. The administrator's password is shown once.
 
-### Обновления
+### Upgrades
 
-- Слепых автообновлений Stalwart нет. Ежедневная проверка сверяет версию с уязвимостями и отозванными релизами и предупреждает администратора.
-- Релизы с новыми функциями ждут 14 дней. Исправления безопасности берутся сразу после тестов, включая обновление сервера с данными.
-- Порядок `upgrade`: закрыть все публичные порты, кроме SSH; сделать копию; проверить файл; заменить; проверить работу локально; открыть порты или восстановить копию.
-- Порты закрыты, поэтому откат в этом окне не теряет письма: серверы-отправители повторят доставку. После открытия портов откат к копии уже потеряет новые письма.
-- Пакеты Ubuntu получают исправления безопасности автоматически.
+- Stalwart is never upgraded blindly. A daily check compares its version with vulnerabilities and withdrawn releases and warns the administrator.
+- Feature releases wait 14 days. Security fixes are taken right after the tests, which include an upgrade of a server with data.
+- The order of `upgrade`: close all public ports except SSH; make a copy; verify the file; replace it; test it locally; open the ports or restore the copy.
+- The ports are closed, so a rollback in this window loses no mail: sending servers try again. Once the ports are open, going back to the copy would lose new mail.
+- Ubuntu packages get security fixes automatically.
 
-## 5. Этапы и критерии приёмки
+## 5. Stages and acceptance
 
-| Этап | Содержание | Готово, когда |
+| Stage | Content | Done when |
 |---|---|---|
-| 0. Разведка | Проверить непроверенное (раздел 7) на тестовой машине | По каждому пункту есть письменный ответ, выбор ядра подтверждён |
-| 1. Основа | Проверки, установка, файрвол, первый запуск | Письмо проходит внутри тестовой машины, повторный запуск ничего не меняет |
-| 2. Почтовая часть | DNS, сертификаты, DKIM, DMARC, MTA-STS, релей | Тесты проходят с локальным DNS и тестовым центром сертификации Pebble |
-| 3. Эксплуатация | Копии, восстановление, обновление, `doctor`, `export`, удаление | Сервер восстановлен с нуля из копии; обновление с данными и откат работают; экспорт читается в Dovecot |
-| 4. Боевой запуск | Реальный VPS и домен | internet.nl без ошибок по почте, кроме DANE и DNSSEC, если они не включены; DMARC оценивается после перехода на `quarantine` или `reject`; Gmail и Outlook принимают письма с SPF, DKIM и DMARC = pass |
+| 0. Research | Check the open questions (section 7) on a test machine | Every question has a written answer, the choice of the core is confirmed |
+| 1. Base | Checks, installation, firewall, first start | A message passes inside the test machine, a second run changes nothing |
+| 2. Mail | DNS, certificates, DKIM, DMARC, MTA-STS, relay | The tests pass with a local DNS and the Pebble test certificate authority |
+| 3. Operation | Backups, restore, upgrade, `doctor`, `export`, removal | A server is rebuilt from a copy; an upgrade with data and a rollback work; the export can be read by Dovecot |
+| 4. Production | A real VPS and domain | internet.nl shows no mail errors, except DANE and DNSSEC when they are off; DMARC is judged after the move to `quarantine` or `reject`; Gmail and Outlook accept messages with SPF, DKIM and DMARC = pass |
 
-**Условие запуска в работу:** нет неисправленных уязвимостей высокой степени, затрагивающих установленную версию.
+**Condition for real use:** no unfixed vulnerabilities of high severity in the installed version.
 
-Этапы 0–3 проходят без домена, на отдельных тестовых системах Ubuntu 26.04 и 24.04 (WSL2 на этом компьютере или QEMU в CI). Уже установленные на компьютере Ubuntu не затрагиваются. Без реального домена и IP нельзя проверить выпуск настоящего сертификата, PTR, порт 25, DANE и попадание во «Входящие».
+Stages 0–3 need no domain and run on separate Ubuntu 26.04 and 24.04 test systems (WSL2, or QEMU in CI). These cannot be tested without a real domain and IP: a real certificate, PTR, port 25, DANE and arrival in the inbox.
 
-### Файлы
+### Files
 
 ```
-mailctl              единый скрипт, версии и SHA-256 внутри
-README.md            установка, ежедневная работа, восстановление
-tools/new-version.sh собирает mailctl с новыми версиями
-tests/CONTRACT.md    что скрипт обещает
-tests/lab/           изолированные тестовые машины и «поддельный интернет»
-tests/integration/   тесты
+mailctl              the script, with versions and SHA-256 inside
+README.md            installation, daily work, restore
+tools/new-version.sh builds a mailctl with newer versions
+tests/CONTRACT.md    what the script promises
+tests/lab/           isolated test machines and a "fake internet"
+tests/integration/   the tests
 ```
 
-## 6. Что можете сделать только вы
+## 6. What only the server owner can do
 
-- Выбрать домен и VPS. Порт 25 должен быть открыт: DigitalOcean и Vultr по умолчанию его закрывают.
-- Настроить PTR у хостера и при необходимости запросить открытие порта 25.
-- Дать токен DNS или внести записи вручную, при желании включить DNSSEC у регистратора.
-- Выбрать хранилище копий и **хранить ключ шифрования вне сервера**: без него копии бесполезны.
-- Подключить TOTP или passkey администратора.
+- Choose a domain and a VPS. Port 25 must be open: DigitalOcean and Vultr block it by default.
+- Set the PTR record at the hosting provider and, if needed, ask for port 25 to be opened.
+- Provide a DNS token or add the records by hand, and optionally turn on DNSSEC at the registrar.
+- Choose the backup storage and **keep the encryption key outside the server**: the backups are useless without it.
+- Set up TOTP or a passkey for the administrator.
 
-Скрипт не может гарантировать попадание во «Входящие»: у нового IP нет репутации, её набирают постепенно. Один сервер также не даёт отказоустойчивости.
+The script cannot guarantee arrival in the inbox: a new IP has no reputation and earns it gradually. A single server also gives no high availability.
 
-## 7. Что выяснилось при разработке
+## 7. What development showed
 
-| Вопрос | Ответ |
+| Question | Answer |
 |---|---|
-| Автоматическая первая настройка | Работает: служба запускается без сети, получает настройки, потом открывается |
-| Подпись релизов | Есть только у сервера, проверена для amd64 и arm64. У CLI, веб-панели и правил подписи нет |
-| Отключить текст вложений и регистрацию OAuth | Оба отключены |
-| Панель администратора только с выбранных IP | Не делали, панель открыта на 443. Защита: длинный пароль, блокировка подбора, второй фактор |
-| Закрепить веб-панель и правила антиспама | Закреплены, берутся с диска. Списки GeoIP Stalwart по-прежнему скачивает сам |
-| Выгрузка чужих ящиков | Работает через временного администратора |
-| Ubuntu 26.04 | Работает. `/tmp` там подключается отдельно, это учтено |
+| Automatic first setup | Works: the service starts without a network, gets its settings, then is opened |
+| Signed releases | Only the server is signed; verified for amd64 and arm64. The CLI, the web panel and the rules have no signature |
+| Turning off attachment text and OAuth registration | Both are off |
+| Admin panel only from chosen IPs | Not done, the panel is open on 443. Protection: a long password, bans for guessing, two-factor login |
+| Pinning the web panel and the spam rules | Pinned and read from the disk. Stalwart still downloads the GeoIP lists itself |
+| Exporting other users' mailboxes | Works through a temporary administrator |
+| Ubuntu 26.04 | Works. It mounts `/tmp` separately, which the script allows for |
 
-Добавилось сверх плана:
+Added beyond the plan:
 
-- Локальный DNS-сервер unbound: без проверки DNSSEC Stalwart молча отключает DANE, а чёрные списки не отвечают публичным DNS.
-- TLSA-записи показываются только при сохранённом DNS-токене: внесённые вручную, они ломают приём почты после первого продления сертификата.
-- Предел Stalwart в 25 писем в час от домена одному адресу не действует на своих пользователей.
+- A local unbound DNS server: without DNSSEC validation Stalwart silently turns DANE off, and blocklists do not answer public DNS servers.
+- TLSA records are shown only when the DNS token is kept: added by hand, they break incoming mail after the first certificate renewal.
+- Stalwart's limit of 25 messages an hour from one domain to one address does not apply to the server's own users.
 
-Не сделано из плана: DMARC и A/AAAA при автоматическом DNS вносятся вручную (Stalwart их не пишет в нужном виде), нет автоматической сборки релизов на GitHub.
+Planned but not done: with automatic DNS, the DMARC and A/AAAA records are still added by hand (Stalwart does not write them in the needed form); there is no automated build of releases on GitHub.
 
-## Источники
+## Sources
 
-- Stalwart: [релизы](https://github.com/stalwartlabs/stalwart/releases), [уязвимости](https://github.com/stalwartlabs/stalwart/security/advisories), [сравнение редакций](https://stalw.art/compare), [версия 1.0](https://stalw.art/blog/stalwart-1-0/), [обновление](https://stalw.art/docs/install/upgrade/), [хранилище](https://stalw.art/docs/install/store/), [безопасность](https://stalw.art/docs/install/security/), [DNS](https://stalw.art/docs/server/dns/automatic/), [ACME](https://stalw.art/docs/server/tls/acme/challenges/)
-- Bulwark: [уязвимости](https://github.com/bulwarkmail/webmail/security/advisories), [размещение на Stalwart](https://bulwarkmail.org/docs/deployment/stalwart-app)
-- [Релизы mailcow](https://github.com/mailcow/mailcow-dockerized/releases)
-- [Новая спецификация DMARC, май 2026](https://dmarc.org/2026/05/ietf-publishes-updated-dmarc-specification/)
-- [Let's Encrypt: переход на 45 дней](https://letsencrypt.org/2025/12/02/from-90-to-45)
-- Ubuntu: [выпуски LTS](https://changelogs.ubuntu.com/meta-release-lts), [файрвол](https://documentation.ubuntu.com/security/security-features/network/firewall/), [изменения в 26.04](https://documentation.ubuntu.com/release-notes/26.04/summary-for-lts-users/)
-- [Vultr: блокировка SMTP](https://docs.vultr.com/support/products/compute/why-is-smtp-blocked)
+- Stalwart: [releases](https://github.com/stalwartlabs/stalwart/releases), [vulnerabilities](https://github.com/stalwartlabs/stalwart/security/advisories), [comparison of editions](https://stalw.art/compare), [version 1.0](https://stalw.art/blog/stalwart-1-0/), [upgrading](https://stalw.art/docs/install/upgrade/), [storage](https://stalw.art/docs/install/store/), [security](https://stalw.art/docs/install/security/), [DNS](https://stalw.art/docs/server/dns/automatic/), [ACME](https://stalw.art/docs/server/tls/acme/challenges/)
+- Bulwark: [vulnerabilities](https://github.com/bulwarkmail/webmail/security/advisories), [hosting on Stalwart](https://bulwarkmail.org/docs/deployment/stalwart-app)
+- [mailcow releases](https://github.com/mailcow/mailcow-dockerized/releases)
+- [The new DMARC specification, May 2026](https://dmarc.org/2026/05/ietf-publishes-updated-dmarc-specification/)
+- [Let's Encrypt: the move to 45 days](https://letsencrypt.org/2025/12/02/from-90-to-45)
+- Ubuntu: [LTS releases](https://changelogs.ubuntu.com/meta-release-lts), [firewall](https://documentation.ubuntu.com/security/security-features/network/firewall/), [changes in 26.04](https://documentation.ubuntu.com/release-notes/26.04/summary-for-lts-users/)
+- [Vultr: SMTP blocking](https://docs.vultr.com/support/products/compute/why-is-smtp-blocked)
